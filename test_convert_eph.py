@@ -2448,3 +2448,258 @@ class TestDuplicateAndSuffixedSvs:
         assert (cls_id, msg_id) == (0x13, 0x06)
         assert payload[2] == 3
         assert "Warning: skipping R32" in capsys.readouterr().err
+
+
+# ============================================================
+# Deferred float parsing (best_only=True) parity
+# ============================================================
+
+class TestBestOnlyParity:
+    """Verify best_only=True produces identical output to full load."""
+
+    IGS_MIXED = os.path.join(_TESTDATA, "BRDC00WRD_R_20260410000_01D_MN.rnx.gz")
+    QZSS_GPS = os.path.join(_TESTDATA, "brdc0400.26.zip")
+
+    @staticmethod
+    def _to_bytes(path, systems, target_time=None, max_age=4.0, best_only=False):
+        nav = convert_eph.load_rinex_nav(
+            path,
+            systems=systems,
+            best_only=best_only,
+            target_time=target_time,
+            max_age_hours=max_age,
+        )
+        msgs = convert_eph.convert_rinex(nav, target_time=target_time,
+                                         max_age_hours=max_age, systems=systems)
+        return b''.join(m[1] for m in msgs)
+
+    @pytest.mark.skipif(
+        not os.path.exists(os.path.join(_TESTDATA, "BRDC00WRD_R_20260410000_01D_MN.rnx.gz")),
+        reason="IGS RINEX test file not available")
+    @pytest.mark.parametrize("systems", [
+        {'GPS', 'QZSS', 'GLO', 'GAL'},
+        {'GPS', 'QZSS', 'GAL'},
+        {'GPS', 'QZSS', 'GLO'},
+    ])
+    def test_rinex3_real_file_parity(self, systems):
+        full = self._to_bytes(self.IGS_MIXED, systems, best_only=False)
+        fast = self._to_bytes(self.IGS_MIXED, systems, best_only=True)
+        assert fast == full and len(fast) > 0
+
+    @pytest.mark.skipif(
+        not os.path.exists(os.path.join(_TESTDATA, "BRDC00WRD_R_20260410000_01D_MN.rnx.gz")),
+        reason="IGS RINEX test file not available")
+    def test_rinex3_target_time_and_glonass_cap_parity(self):
+        target = datetime.datetime(2026, 2, 10, 2, 0, 0)
+        systems = {'GPS', 'QZSS', 'GLO', 'GAL'}
+        full = self._to_bytes(self.IGS_MIXED, systems, target_time=target, best_only=False)
+        fast = self._to_bytes(self.IGS_MIXED, systems, target_time=target, best_only=True)
+        assert fast == full and len(fast) > 0
+
+    @pytest.mark.skipif(
+        not os.path.exists(os.path.join(_TESTDATA, "brdc0400.26.zip")),
+        reason="QZSS RINEX test files not available")
+    @pytest.mark.parametrize("target", [None, datetime.datetime(2026, 2, 9, 12, 0, 0)])
+    def test_rinex2_real_files_parity(self, tmp_path, target):
+        import zipfile
+        with zipfile.ZipFile(self.QZSS_GPS, 'r') as zf:
+            zf.extractall(tmp_path)
+        for fname, systems in (("brdc0400.26n", {'GPS'}), ("brdc0400.26q", {'QZSS'})):
+            p = str(tmp_path / fname)
+            full = self._to_bytes(p, systems, target_time=target, best_only=False)
+            fast = self._to_bytes(p, systems, target_time=target, best_only=True)
+            assert fast == full and len(fast) > 0
+
+    @staticmethod
+    def _gal_block(sv, epoch_str, af0, dsrc, sqrt_a="5.440608079910D+03"):
+        z = " 0.000000000000E+00"
+        dsrc_str = f"{dsrc:19.12E}" if dsrc is not None else " " * 19
+        return (
+            f"{sv} {epoch_str}{af0:19.12E}{0.0:19.12E}{0.0:19.12E}\n"
+            + f"    {z * 4}\n"
+            + f"    {z * 3}{sqrt_a:>19s}\n"
+            + f"    {z * 4}\n" * 2
+            + f"    {z}{dsrc_str}{2405.0:19.12E}{0.0:19.12E}\n"
+            + f"    {z * 4}\n" * 2
+        )
+
+    def test_galileo_and_blank_sentinel_edge_cases(self, tmp_path):
+        body = (
+            # E01: I/NAV at 00:00, newer F/NAV at 12:00 -> must keep I/NAV at 00:00
+            self._gal_block("E01", "2026 02 10 00 00 00", -1e-4, 513.0)
+            + self._gal_block("E01", "2026 02 10 12 00 00", -2e-4, 258.0)
+            # E02: F/NAV only -> must keep F/NAV
+            + self._gal_block("E02", "2026 02 10 12 00 00", -3e-4, 258.0)
+            # E03: valid I/NAV at 00:00, blank-sqrtA I/NAV at 12:00 -> must not shadow 00:00
+            + self._gal_block("E03", "2026 02 10 00 00 00", -4e-4, 513.0)
+            + self._gal_block("E03", "2026 02 10 12 00 00", -5e-4, 513.0, sqrt_a=" " * 19)
+        )
+        p = tmp_path / "gal_edge.rnx"
+        p.write_text(
+            "     3.04           N: GNSS NAV DATA    E: GALILEO          RINEX VERSION / TYPE\n"
+            "                                                            END OF HEADER\n"
+            + body
+        )
+
+        # Default mode: E01 picks 00:00 I/NAV, E02 picks 12:00 F/NAV, E03 picks 00:00 I/NAV
+        nav_fast = convert_eph.load_rinex_nav(str(p), systems={'GAL'}, best_only=True)
+        nav_full = convert_eph.load_rinex_nav(str(p), systems={'GAL'}, best_only=False)
+        assert (
+            convert_eph.convert_rinex(nav_fast, systems={'GAL'})
+            == convert_eph.convert_rinex(nav_full, systems={'GAL'})
+        )
+        assert nav_fast['E01'][0][0] == datetime.datetime(2026, 2, 10, 0, 0, 0)
+        assert nav_fast['E02'][0][0] == datetime.datetime(2026, 2, 10, 12, 0, 0)
+        assert nav_fast['E03'][0][0] == datetime.datetime(2026, 2, 10, 0, 0, 0)
+
+        # Target 12:00 max_age=4h: E01 (has I/NAV at 00:00, outside window) must NOT pick F/NAV at 12:00
+        target = datetime.datetime(2026, 2, 10, 12, 0, 0)
+        nav_target = convert_eph.load_rinex_nav(
+            str(p), systems={'GAL'}, best_only=True, target_time=target, max_age_hours=4.0,
+        )
+        assert 'E01' not in nav_target
+        assert 'E03' not in nav_target
+        assert 'E02' in nav_target
+
+    def test_galileo_fnav_before_blank_same_epoch_parity(self, tmp_path):
+        body = (
+            self._gal_block("E05", "2026 02 10 00 00 00", -1e-4, 513.0)
+            + self._gal_block("E05", "2026 02 10 12 00 00", -2e-4, 258.0)
+            + self._gal_block("E05", "2026 02 10 12 00 00", -3e-4, None)
+        )
+        p = tmp_path / "gal_fnav_blank.rnx"
+        p.write_text(
+            "     3.04           N: GNSS NAV DATA    E: GALILEO          RINEX VERSION / TYPE\n"
+            "                                                            END OF HEADER\n"
+            + body
+        )
+        full = self._to_bytes(str(p), {'GAL'}, best_only=False)
+        fast = self._to_bytes(str(p), {'GAL'}, best_only=True)
+        assert fast == full and len(fast) > 0
+        assert convert_eph.load_rinex_nav(str(p), systems={'GAL'}, best_only=True)['E05'][0][0] == (
+            datetime.datetime(2026, 2, 10, 0, 0, 0)
+        )
+
+    def test_corrupt_winning_epoch_falls_back(self, tmp_path, capsys):
+        older = self._gal_block("E01", "2026 02 10 00 00 00", -1e-4, 513.0)
+        corrupt_clock = self._gal_block("E01", "2026 02 10 12 00 00", -2e-4, 513.0).replace(
+            f"{-2e-4:19.12E}", " BAD_CLOCK_VALUE   ", 1
+        )
+        corrupt_data = (
+            self._gal_block("E02", "2026 02 10 00 00 00", -3e-4, 513.0)
+            + self._gal_block("E02", "2026 02 10 12 00 00", -4e-4, 513.0)
+        )
+        # Corrupt a non-sentinel orbital field on E02 12:00
+        lines = corrupt_data.splitlines(keepends=True)
+        lines[9] = "    " + " BAD_ORBIT_VALUE   " + lines[9][23:]
+        p = tmp_path / "corrupt_win.rnx"
+        p.write_text(
+            "     3.04           N: GNSS NAV DATA    E: GALILEO          RINEX VERSION / TYPE\n"
+            "                                                            END OF HEADER\n"
+            + older + corrupt_clock + "".join(lines)
+        )
+        full = self._to_bytes(str(p), {'GAL'}, best_only=False)
+        fast = self._to_bytes(str(p), {'GAL'}, best_only=True)
+        assert fast == full
+        nav_fast = convert_eph.load_rinex_nav(str(p), systems={'GAL'}, best_only=True)
+        assert nav_fast['E01'][0][0] == datetime.datetime(2026, 2, 10, 0, 0, 0)
+        assert nav_fast['E02'][0][0] == datetime.datetime(2026, 2, 10, 0, 0, 0)
+        assert "Warning: skipping malformed record" in capsys.readouterr().err
+
+    @classmethod
+    def _bad_clock_block(cls, sv, epoch_str, af0, dsrc):
+        return cls._gal_block(sv, epoch_str, af0, dsrc).replace(
+            f"{af0:19.12E}", " BAD_CLOCK_VALUE   ", 1
+        )
+
+    @staticmethod
+    def _write_gal(tmp_path, name, body):
+        p = tmp_path / name
+        p.write_text(
+            "     3.04           N: GNSS NAV DATA    E: GALILEO          RINEX VERSION / TYPE\n"
+            "                                                            END OF HEADER\n"
+            + body
+        )
+        return str(p)
+
+    def test_malformed_same_epoch_duplicate_does_not_shadow_valid(self, tmp_path):
+        body = (
+            # E01: malformed I/NAV then valid I/NAV at 12:00 -> 12:00
+            self._gal_block("E01", "2026 02 10 00 00 00", -1e-4, 513.0)
+            + self._bad_clock_block("E01", "2026 02 10 12 00 00", -2e-4, 513.0)
+            + self._gal_block("E01", "2026 02 10 12 00 00", -3e-4, 513.0)
+            # E02: malformed I/NAV preferred over valid F/NAV at 12:00 -> F/NAV 12:00
+            + self._bad_clock_block("E02", "2026 02 10 12 00 00", -4e-4, 513.0)
+            + self._gal_block("E02", "2026 02 10 12 00 00", -5e-4, 258.0)
+        )
+        p = self._write_gal(tmp_path, "gal_dup_malformed.rnx", body)
+        for target in (None, datetime.datetime(2026, 2, 10, 12, 0, 0)):
+            assert (self._to_bytes(p, {'GAL'}, target_time=target, best_only=True)
+                    == self._to_bytes(p, {'GAL'}, target_time=target, best_only=False))
+            nav = convert_eph.load_rinex_nav(p, systems={'GAL'}, best_only=True,
+                                             target_time=target)
+            assert nav['E01'][0][0] == datetime.datetime(2026, 2, 10, 12, 0, 0)
+            assert nav['E01'][0][1]['SVclockBias'] == pytest.approx(-3e-4)
+            assert nav['E02'][0][0] == datetime.datetime(2026, 2, 10, 12, 0, 0)
+            assert nav['E02'][0][1]['SVclockBias'] == pytest.approx(-5e-4)
+
+    def test_malformed_inav_does_not_suppress_fnav(self, tmp_path):
+        body = (
+            # E01: only I/NAV is malformed -> F/NAV usable, also when I/NAV is outside window
+            self._bad_clock_block("E01", "2026 02 10 00 00 00", -1e-4, 513.0)
+            + self._gal_block("E01", "2026 02 10 12 00 00", -2e-4, 258.0)
+            # E02: malformed I/NAV plus valid blank-sqrtA I/NAV -> F/NAV still suppressed
+            + self._bad_clock_block("E02", "2026 02 10 00 00 00", -3e-4, 513.0)
+            + self._gal_block("E02", "2026 02 10 06 00 00", -4e-4, 517.0, sqrt_a=" " * 19)
+            + self._gal_block("E02", "2026 02 10 12 00 00", -5e-4, 258.0)
+        )
+        p = self._write_gal(tmp_path, "gal_inav_malformed.rnx", body)
+        for target in (None, datetime.datetime(2026, 2, 10, 12, 0, 0)):
+            assert (self._to_bytes(p, {'GAL'}, target_time=target, best_only=True)
+                    == self._to_bytes(p, {'GAL'}, target_time=target, best_only=False))
+            nav = convert_eph.load_rinex_nav(p, systems={'GAL'}, best_only=True,
+                                             target_time=target)
+            assert nav['E01'][0][0] == datetime.datetime(2026, 2, 10, 12, 0, 0)
+            assert 'E02' not in nav
+
+    def test_rinex4_best_only_parity(self, tmp_path):
+        cnav = (
+            "> EPH G01 CNAV\n"
+            + self._gal_block("G01", "2026 02 10 12 00 00", -1e-4, 513.0)
+            + "     0.000000000000E+00 0.000000000000E+00 0.000000000000E+00 0.000000000000E+00\n"
+        )
+        rnx4 = (
+            "     4.01           N: GNSS NAV DATA    M: MIXED            RINEX VERSION / TYPE\n"
+            "                                                            END OF HEADER\n"
+            + cnav
+            + "> STO G01 LNAV\n    2026 02 10 00 00 00 GPUT\n     0.0 0.0 0.0 0.0\n"
+            + "> EPH G01 LNAV\n" + self._gal_block("G01", "2026 02 10 00 00 00", -1e-4, 0.0)
+            + "> EPH E01 FNAV\n" + self._gal_block("E01", "2026 02 10 12 00 00", -2e-4, 258.0)
+            + "> EPH E01 INAV\n" + self._gal_block("E01", "2026 02 10 12 00 00", -3e-4, 513.0)
+            + "> EPH E02 INAV\n" + self._gal_block("E02", "2026 02 10 10 00 00", -4e-4, None)
+        )
+        p = tmp_path / "rnx4_parity.rnx"
+        p.write_text(rnx4)
+        full = self._to_bytes(str(p), {'GPS', 'GAL'}, best_only=False)
+        fast = self._to_bytes(str(p), {'GPS', 'GAL'}, best_only=True)
+        assert fast == full and len(fast) > 0
+
+    def test_main_empty_filter_result_exits_cleanly(self, tmp_path, monkeypatch, capsys):
+        p = tmp_path / "gal.rnx"
+        p.write_text(
+            "     3.04           N: GNSS NAV DATA    E: GALILEO          RINEX VERSION / TYPE\n"
+            "                                                            END OF HEADER\n"
+            + self._gal_block("E01", "2026 02 10 00 00 00", -1e-4, 513.0)
+        )
+        out_ubx = tmp_path / "out.ubx"
+        monkeypatch.setattr(
+            sys, 'argv',
+            ['convert_eph.py', str(p), '-o', str(out_ubx), '--time', '2026-02-20', '--systems', 'GAL'],
+        )
+        with pytest.raises(SystemExit) as exc:
+            convert_eph.main()
+        assert exc.value.code == 1
+        err = capsys.readouterr().err
+        assert "unsupported RINEX format" not in err
+        assert "No satellite data found, skipping." in err
+        assert "No ephemeris data converted." in err

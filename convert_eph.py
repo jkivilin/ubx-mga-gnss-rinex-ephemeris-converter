@@ -136,6 +136,93 @@ def _is_end_of_header(line):
     return line[60:].strip() == 'END OF HEADER'
 
 
+class _BestEpochSelector:
+    """Track winning RINEX block per SV so float parsing runs only on winners."""
+
+    def __init__(self, target_time=None, max_age_hours=4.0, *, is_rinex2=False):
+        self.target_time = target_time
+        self.max_age_hours = max_age_hours
+        self.is_rinex2 = is_rinex2
+        self._candidates = {}   # SV -> {epoch: [(block, dsrc), ...]} in file order
+        self._inav_blocks = {}  # Galileo SV -> I/NAV blocks, ignoring time window and sentinel
+        self._has_inav = {}     # Galileo SV -> bool, once resolved
+
+    def mark_inav(self, sv_label, block):
+        """Record an I/NAV block; it counts only if it later parses."""
+        self._inav_blocks.setdefault(sv_label, []).append(block)
+
+    def consider(self, sv_label, epoch, block, dsrc=None):
+        """Evaluate one valid-sentinel record as a candidate winner for sv_label."""
+        if self.target_time is not None:
+            age_limit = min(self.max_age_hours, 1.0) if sv_label[0] == 'R' else self.max_age_hours
+            if abs((epoch - self.target_time).total_seconds()) / 3600.0 > age_limit:
+                return
+
+        self._candidates.setdefault(sv_label, {}).setdefault(epoch, []).append((block, dsrc))
+
+    def _parse_block(self, sv_label, block):
+        if self.is_rinex2:
+            return _parse_rinex2_nav_record(block)
+        prefix = sv_label[0]
+        if prefix == 'R':
+            return _parse_rinex3_glo_record(block)
+        fields = RINEX3_GAL_FIELDS if prefix == 'E' else RINEX3_NAV_FIELDS
+        return _parse_rinex3_nav_record(block, 'GJRE', fields)
+
+    def _sv_has_inav(self, sv_label):
+        """Match _finalize_nav: only a successfully parsed I/NAV record counts."""
+        if sv_label not in self._has_inav:
+            self._has_inav[sv_label] = any(
+                self._parse_block(sv_label, block) for block in self._inav_blocks.get(sv_label, ())
+            )
+        return self._has_inav[sv_label]
+
+    def _epoch_winner(self, sv_label, records):
+        """Match _record_to_nav: first parsed record wins, Galileo I/NAV over others."""
+        if sv_label[0] == 'E':
+            records = sorted(
+                records, key=lambda rec: not (rec[1] is not None and _is_inav(rec[1])),
+            )
+        for block, dsrc in records:
+            res = self._parse_block(sv_label, block)
+            if res:
+                return res, dsrc
+        return None, None
+
+    def materialize(self):
+        """Parse full fields for winning blocks (with fallback on malformed epochs)."""
+        nav = {}
+        for sv_label, by_epoch in self._candidates.items():
+            if self.target_time is None:
+                ordered = sorted(by_epoch.items(), key=lambda item: item[0], reverse=True)
+            else:
+                ordered = sorted(
+                    by_epoch.items(),
+                    key=lambda item: (abs((item[0] - self.target_time).total_seconds()), item[0]),
+                )
+            for _, records in ordered:
+                res, dsrc = self._epoch_winner(sv_label, records)
+                if res is None:
+                    continue
+                if (sv_label[0] == 'E' and dsrc is not None and math.isfinite(dsrc)
+                        and not _is_inav(dsrc) and self._sv_has_inav(sv_label)):
+                    continue
+                nav[res[0]] = [(res[1], res[2])]
+                break
+        return nav or None
+
+
+def _has_valid_sentinel(block, line_idx, col_start):
+    """True when the sentinel float field on block[line_idx] is non-blank and finite."""
+    if len(block) <= line_idx:
+        return False
+    try:
+        val = _parse_rinex2_float(block[line_idx].rstrip('\r\n')[col_start:col_start+19])
+    except (ValueError, OverflowError):
+        return False
+    return math.isfinite(val)
+
+
 def _extract_rinex2_meta(lines):
     """Extract (sv_label, epoch_dt, offset) from a RINEX 2 record header."""
     header = lines[0].rstrip('\r\n')
@@ -198,12 +285,14 @@ def _parse_rinex2_nav_record(lines):
     return sv_label, epoch, fields
 
 
-def parse_rinex2_nav(filepath, systems=None):
+def parse_rinex2_nav(filepath, systems=None, *, best_only=False,
+                     target_time=None, max_age_hours=4.0):
     """Parse RINEX 2 navigation file into per-SV epoch records.
 
     Returns dict mapping SV label to sorted list of (epoch_dt, fields), or None.
     """
     prefixes = _systems_to_prefixes(systems)
+    selector = _BestEpochSelector(target_time, max_age_hours, is_rinex2=True) if best_only else None
     by_sv = {}
     with _open_text(filepath) as f:
         for line in f:
@@ -217,19 +306,25 @@ def parse_rinex2_nav(filepath, systems=None):
         if not line.strip():
             i += 1
             continue
-        meta = _extract_rinex2_meta(data_lines[i:i+8])
+        block = data_lines[i:i+8]
+        meta = _extract_rinex2_meta(block)
         if meta is None:
             i += 1
             continue
-        if meta[0][0] not in prefixes:
+        sv_label, epoch, offset = meta
+        if sv_label[0] not in prefixes:
             i += 8
             continue
-        result = _parse_rinex2_nav_record(data_lines[i:i+8])
-        if result:
-            _record_to_nav(by_sv, *result)
+        if selector is not None:
+            if _has_valid_sentinel(block, 2, 60 + offset):
+                selector.consider(sv_label, epoch, block)
+        else:
+            result = _parse_rinex2_nav_record(block)
+            if result:
+                _record_to_nav(by_sv, *result)
         i += 8
 
-    return _finalize_nav(by_sv)
+    return selector.materialize() if selector is not None else _finalize_nav(by_sv)
 
 
 # ---- RINEX 3 / 4 manual parser ----
@@ -372,7 +467,42 @@ def _iter_rinex3_blocks(f):
         yield sys_char, line, n_lines
 
 
-def _parse_rinex4_blocks(f, prefixes, by_sv):
+def _handle_rinex3_block(sys_char, block, prefixes, by_sv, selector):
+    """Route a framed RINEX 3/4 record block to full parsing or best-epoch selection."""
+    if selector is not None:
+        meta = _extract_rinex3_meta(block[0], allowed_systems=prefixes)
+        if meta is None:
+            return
+        sv_label, epoch = meta
+        if sys_char == 'R':
+            if _has_valid_sentinel(block, 1, 4):
+                selector.consider(sv_label, epoch, block)
+            return
+        dsrc = None
+        if sys_char == 'E' and len(block) > 5:
+            try:
+                dsrc = _parse_rinex2_float(block[5].rstrip('\r\n')[23:42])
+            except (ValueError, OverflowError) as e:
+                print(f"  Warning: skipping malformed record {sv_label} @ {epoch}: {e}",
+                      file=sys.stderr)
+                return
+        if sys_char == 'E' and dsrc is not None and _is_inav(dsrc):
+            selector.mark_inav(sv_label, block)
+        if _has_valid_sentinel(block, 2, 61):
+            selector.consider(sv_label, epoch, block, dsrc=dsrc)
+        return
+
+    if sys_char == 'R':
+        res = _parse_rinex3_glo_record(block)
+    elif sys_char == 'E':
+        res = _parse_rinex3_nav_record(block, prefixes, RINEX3_GAL_FIELDS)
+    else:
+        res = _parse_rinex3_nav_record(block, prefixes)
+    if res:
+        _record_to_nav(by_sv, *res)
+
+
+def _parse_rinex4_blocks(f, prefixes, by_sv, selector):
     """Stream RINEX 4 body records framed on '> ' markers."""
     current_meta = None
     body = []
@@ -386,16 +516,9 @@ def _parse_rinex4_blocks(f, prefixes, by_sv):
         if msg_type not in _RINEX4_EPH_TYPES.get(sys_char, ()):
             return
         rec = [ln for ln in body if ln.strip()]
-        if sys_char == 'R' and len(rec) >= 4:
-            res = _parse_rinex3_glo_record(rec[:4])
-        elif sys_char == 'E' and len(rec) >= 8:
-            res = _parse_rinex3_nav_record(rec[:8], prefixes, RINEX3_GAL_FIELDS)
-        elif sys_char in ('G', 'J') and len(rec) >= 8:
-            res = _parse_rinex3_nav_record(rec[:8], prefixes)
-        else:
-            res = None
-        if res:
-            _record_to_nav(by_sv, *res)
+        need = _RECORD_LINES[sys_char]
+        if len(rec) >= need:
+            _handle_rinex3_block(sys_char, rec[:need], prefixes, by_sv, selector)
 
     for line in f:
         if line.startswith('>'):
@@ -411,7 +534,8 @@ def _parse_rinex4_blocks(f, prefixes, by_sv):
     _flush()
 
 
-def parse_rinex3_nav(filepath, systems='GJRE'):
+def parse_rinex3_nav(filepath, systems='GJRE', *, best_only=False,
+                     target_time=None, max_age_hours=4.0):
     """Parse RINEX 3 or 4 navigation file, extracting only specified systems.
 
     Supports GPS (G), QZSS (J), GLONASS (R), and Galileo (E) broadcast records.
@@ -419,6 +543,7 @@ def parse_rinex3_nav(filepath, systems='GJRE'):
     Returns dict mapping SV label to sorted list of (epoch_dt, fields), or None.
     """
     prefixes = _systems_to_prefixes(systems)
+    selector = _BestEpochSelector(target_time, max_age_hours) if best_only else None
     by_sv = {}
 
     with _open_text(filepath) as f:
@@ -434,7 +559,7 @@ def parse_rinex3_nav(filepath, systems='GJRE'):
                     break
 
         if major_ver >= 4:
-            _parse_rinex4_blocks(f, prefixes, by_sv)
+            _parse_rinex4_blocks(f, prefixes, by_sv, selector)
         else:
             for sys_char, header_line, n_lines in _iter_rinex3_blocks(f):
                 if sys_char not in prefixes:
@@ -449,16 +574,9 @@ def parse_rinex3_nav(filepath, systems='GJRE'):
                     block.append(nxt)
                 if len(block) < n_lines:
                     break
-                if sys_char == 'R':
-                    res = _parse_rinex3_glo_record(block)
-                elif sys_char == 'E':
-                    res = _parse_rinex3_nav_record(block, prefixes, RINEX3_GAL_FIELDS)
-                else:
-                    res = _parse_rinex3_nav_record(block, prefixes)
-                if res:
-                    _record_to_nav(by_sv, *res)
+                _handle_rinex3_block(sys_char, block, prefixes, by_sv, selector)
 
-    return _finalize_nav(by_sv)
+    return selector.materialize() if selector is not None else _finalize_nav(by_sv)
 
 
 GAL_INAV_MASK = 0x05  # DataSrc bit 0: I/NAV E1-B, bit 2: I/NAV E5b-I (bit 1: F/NAV E5a-I)
@@ -505,7 +623,8 @@ def parse_sv_label(sv_label, *, systems=None, warn=False):
     return prefix, sv_num
 
 
-def load_rinex_nav(filepath, systems=None):
+def load_rinex_nav(filepath, systems=None, *, best_only=False,
+                   target_time=None, max_age_hours=4.0):
     """Load RINEX 2/3/4 navigation file into per-SV epoch records.
 
     Returns dict mapping SV label ('G##', 'J##', 'R##', 'E##') to sorted
@@ -517,9 +636,15 @@ def load_rinex_nav(filepath, systems=None):
         raise RuntimeError(f"Could not parse {filepath} (unsupported RINEX format)")
 
     if major_ver >= 3:
-        nav = parse_rinex3_nav(filepath, systems=prefixes)
+        nav = parse_rinex3_nav(
+            filepath, systems=prefixes, best_only=best_only,
+            target_time=target_time, max_age_hours=max_age_hours,
+        )
     else:
-        nav = parse_rinex2_nav(filepath, systems=prefixes)
+        nav = parse_rinex2_nav(
+            filepath, systems=prefixes, best_only=best_only,
+            target_time=target_time, max_age_hours=max_age_hours,
+        )
 
     return nav or {}
 
@@ -1642,14 +1767,21 @@ Examples:
             print(f"  Warning: failed to parse header: {e}", file=sys.stderr)
 
         try:
-            nav = load_rinex_nav(input_file, systems=systems)
+            nav = load_rinex_nav(
+                input_file,
+                systems=systems,
+                best_only=not args.all_epochs,
+                target_time=target_time,
+                max_age_hours=args.max_age,
+            )
         except Exception as e:
             print(f"  Error: {e}", file=sys.stderr)
             continue
 
         svs = list(nav.keys())
         all_times = sorted({ep for recs in nav.values() for ep, _ in recs})
-        print(f"  Satellites: {len(svs)}, epochs: {len(all_times)}", file=sys.stderr)
+        label = "Satellites" if args.all_epochs else "Selected satellites"
+        print(f"  {label}: {len(svs)}, epochs: {len(all_times)}", file=sys.stderr)
         if all_times:
             print(f"  Time range: {all_times[0].isoformat()} to {all_times[-1].isoformat()}",
                   file=sys.stderr)
