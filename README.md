@@ -286,7 +286,7 @@ No hardware or network access is required — all tests run offline using constr
 
 ## Development
 
-This project was developed with the assistance of Claude Opus 4.6 extended thinking (Anthropic).
+This project was developed with the assistance of various LLM models from various vendors.
 
 ## License
 
