@@ -164,8 +164,8 @@ INAV_AF0 = -6.332648918033e-04
 
 def _gal_af0(path):
     nav = convert_eph.load_rinex_nav(path)
-    d = nav.sel(sv="E36").dropna(dim="time", how="all")
-    return float(d["SVclockBias"].values[0]), int(d["DataSrc"].values[0])
+    _, fields = nav["E36"][0]
+    return float(fields["SVclockBias"]), int(fields["DataSrc"])
 
 
 @pytest.mark.parametrize("order", ["fnav_first", "inav_first"])
@@ -211,10 +211,10 @@ def test_galileo_mixed_order_across_epochs_rinex3(tmp_path):
     p = tmp_path / "gal3mix.rnx"
     p.write_text(HDR3 + GAL_FNAV + GAL_INAV + GAL_1210_INAV_THEN_FNAV)
     nav = convert_eph.load_rinex_nav(str(p))
-    d = nav.sel(sv="E36").dropna(dim="time", how="all")
-    assert [int(x) % 2 for x in d["DataSrc"].values] == [1, 1]
-    assert float(d["SVclockBias"].values[0]) == INAV_AF0
-    assert float(d["SVclockBias"].values[1]) == -6.332836346701e-04
+    recs = nav["E36"]
+    assert [int(fields["DataSrc"]) % 2 for _, fields in recs] == [1, 1]
+    assert float(recs[0][1]["SVclockBias"]) == INAV_AF0
+    assert float(recs[1][1]["SVclockBias"]) == -6.332836346701e-04
 
 
 GAL_E02_513_THEN_516 = """E02 2026 02 09 19 00 00 1.683452865109e-05 2.856381797756e-12 0.000000000000e+00
@@ -241,9 +241,9 @@ def test_galileo_e5b_inav_record_is_kept(tmp_path):
     p = tmp_path / "gal516.rnx"
     p.write_text(HDR3 + GAL_E02_513_THEN_516)
     nav = convert_eph.load_rinex_nav(str(p))
-    d = nav.sel(sv="E02").dropna(dim="time", how="all")
-    assert [int(x) for x in d["DataSrc"].values] == [513, 516]
-    assert float(d["SVclockBias"].values[1]) == 1.685688039288e-05
+    recs = nav["E02"]
+    assert [int(fields["DataSrc"]) for _, fields in recs] == [513, 516]
+    assert float(recs[1][1]["SVclockBias"]) == 1.685688039288e-05
     assert convert_eph._is_inav(516) and convert_eph._is_inav(513) and convert_eph._is_inav(517)
     assert not convert_eph._is_inav(258) and not convert_eph._is_inav(2)
 
@@ -255,20 +255,22 @@ def test_rinex4_blank_datasrc_record_loads(tmp_path):
     """A blank DataSrc field (NaN) must not abort loading."""
     p = tmp_path / "blank4.rnx"
     p.write_text(HDR4 + "> EPH E36 INAV\n" + GAL_BLANK_DSRC)
-    d = convert_eph.load_rinex_nav(str(p)).sel(sv="E36")
-    assert math.isnan(float(d["DataSrc"].values[0]))
-    assert float(d["SVclockBias"].values[0]) == INAV_AF0
+    _, fields = convert_eph.load_rinex_nav(str(p))["E36"][0]
+    assert math.isnan(float(fields["DataSrc"]))
+    assert float(fields["SVclockBias"]) == INAV_AF0
 
 
 def test_rinex4_inav_wins_over_blank_datasrc(tmp_path):
     p = tmp_path / "blank4dup.rnx"
     p.write_text(HDR4 + "> EPH E36 INAV\n" + GAL_INAV + "> EPH E36 INAV\n" + GAL_BLANK_DSRC)
     nav = convert_eph.load_rinex_nav(str(p))
-    assert float(nav.sel(sv="E36")["DataSrc"].values[0]) == 513.0
+    assert float(nav["E36"][0][1]["DataSrc"]) == 513.0
 
 
 def test_is_inav_edge_values():
     assert not convert_eph._is_inav(float("nan"))
+    assert not convert_eph._is_inav(float("inf"))
+    assert not convert_eph._is_inav(float("-inf"))
     assert not convert_eph._is_inav(0)
     assert convert_eph._is_inav(4.0) and convert_eph._is_inav(517.0)
 

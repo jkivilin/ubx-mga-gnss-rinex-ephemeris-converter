@@ -1,6 +1,4 @@
-# convert_eph.py
-georinex>=1.16
-numpy
+# convert_eph.py uses Python stdlib only
 
 # ubx_tool.py
 pyubx2>=1.2.38
