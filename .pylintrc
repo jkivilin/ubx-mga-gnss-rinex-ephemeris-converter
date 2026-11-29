@@ -18,7 +18,7 @@ disable=
     W0201, # attribute-defined-outside-init (pytest setup pattern)
     W0212, # protected-access (tests accessing _parse methods)
     W0613, # unused-argument (ser_unused in offline commands)
-    W0718, # broad-exception-caught (georinex fallback)
+    W0718, # broad-exception-caught (CLI per-file error handling)
     W1514, # unspecified-encoding (RINEX files)
     E1101, # no-member (pyubx2 dynamic attributes)
     E0606, # possibly-used-before-assignment (false positive on msg_id)
