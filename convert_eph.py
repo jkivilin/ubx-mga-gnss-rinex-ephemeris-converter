@@ -2,11 +2,11 @@
 """
 convert_eph.py -- Convert RINEX navigation files to u-blox MGA assistance messages.
 
-Reads RINEX 2/3 GPS, QZSS, GLONASS, and Galileo navigation files and produces UBX
+Reads RINEX 2/3/4 GPS, QZSS, GLONASS, and Galileo navigation files and produces UBX
 binary files containing MGA ephemeris (EPH), health, ionosphere, UTC, and time offset
 messages for assisted GNSS startup.
 
-Dependencies: georinex, numpy
+Dependencies: None (Python 3.10+ standard library only)
 
 Usage:
   convert_eph.py brdc0380.26n -o eph.ubx
@@ -16,37 +16,26 @@ Usage:
 
 import argparse
 import contextlib
-import gzip
-import os
-import re
-import shutil
-import sys
 import datetime
-import struct
+import gzip
 import math
-import tempfile
-import warnings
-import numpy as np
-import xarray as xr
-import georinex as gr
+import re
+import struct
+import sys
 
 
 @contextlib.contextmanager
-def _open_rinex(filepath):
-    """Yield a path to a plain RINEX file, decompressing .gz if needed."""
+def _open_text(filepath):
+    """Yield a text stream for a plain or gzip-compressed RINEX file."""
     if filepath.endswith('.gz'):
-        with tempfile.NamedTemporaryFile(suffix='.rnx', delete=False) as tmp:
-            tmp_path = tmp.name
-        try:
-            with gzip.open(filepath, 'rb') as f_in, open(tmp_path, 'wb') as f_out:
-                shutil.copyfileobj(f_in, f_out)
-            yield tmp_path
-        finally:
-            os.unlink(tmp_path)
+        with gzip.open(filepath, 'rt', encoding='ascii', errors='replace') as f:
+            yield f
     else:
-        yield filepath
+        with open(filepath, 'r', encoding='ascii', errors='replace') as f:
+            yield f
 
-# ---- RINEX 2 manual parser (fallback for georinex limitations) ----
+
+# ---- RINEX 2 manual parser ----
 
 # Field order for RINEX 2 GPS/QZSS navigation records (after header line)
 # 7 data lines x 4 values = 28 parameters
@@ -79,13 +68,104 @@ RINEX_GLO_FIELDS = [
 ]
 
 
+_GLO_SCALE_FIELDS = frozenset({'X', 'Y', 'Z', 'dX', 'dY', 'dZ', 'dX2', 'dY2', 'dZ2'})
+
+
 def _parse_rinex2_float(s):
-    """Parse RINEX 2 FORTRAN-style float (D exponent -> E)."""
+    """Parse RINEX FORTRAN-style float (D/d exponent -> E)."""
     s = s.strip()
     if not s:
         return float('nan')
-    s = s.replace('D', 'E').replace('d', 'e')
-    return float(s)
+    return float(s.replace('D', 'E').replace('d', 'e'))
+
+
+def _parse_fixed_fields(lines, field_names, indent, *, glo_scale=False):
+    """Parse 4-column x 19-char fixed-width RINEX ephemeris data lines."""
+    fields = {}
+    field_idx = 0
+    num_fields = len(field_names)
+    for raw_line in lines:
+        line = raw_line.rstrip('\r\n')
+        for col in range(4):
+            if field_idx >= num_fields:
+                return fields
+            start = indent + col * 19
+            val = _parse_rinex2_float(line[start:start+19])
+            fname = field_names[field_idx]
+            if glo_scale and fname in _GLO_SCALE_FIELDS:
+                val *= 1000.0
+            fields[fname] = val
+            field_idx += 1
+    return fields
+
+
+def _record_to_nav(by_sv, sv_label, epoch, fields):
+    """Store one parsed record into per-SV epoch map with Galileo I/NAV preference."""
+    sv_epochs = by_sv.setdefault(sv_label, {})
+    existing = sv_epochs.get(epoch)
+    if existing is None:
+        sv_epochs[epoch] = fields
+    elif sv_label[0] == 'E':
+        if _is_inav(fields.get('DataSrc', float('nan'))) and not _is_inav(
+                existing.get('DataSrc', float('nan'))):
+            sv_epochs[epoch] = fields
+
+
+def _finalize_nav(by_sv):
+    """Filter F/NAV-only epochs for Galileo SVs with I/NAV data and sort ascending."""
+    nav = {}
+    for sv_label, epochs_map in by_sv.items():
+        if sv_label[0] == 'E':
+            has_inav = any(
+                _is_inav(f.get('DataSrc', float('nan')))
+                for f in epochs_map.values()
+            )
+            if has_inav:
+                epochs_map = {
+                    ep: f for ep, f in epochs_map.items()
+                    if math.isnan(f.get('DataSrc', float('nan')))
+                    or _is_inav(f.get('DataSrc', float('nan')))
+                }
+        if epochs_map:
+            nav[sv_label] = sorted(epochs_map.items())
+    return nav or None
+
+
+def _is_end_of_header(line):
+    """True if line is a standard RINEX END OF HEADER record."""
+    return line[60:].strip() == 'END OF HEADER'
+
+
+def _extract_rinex2_meta(lines):
+    """Extract (sv_label, epoch_dt, offset) from a RINEX 2 record header."""
+    header = lines[0].rstrip('\r\n')
+    if len(header) < 22:
+        return None
+    sv_char = header[0]
+    if sv_char.isalpha():
+        prefix = sv_char
+        offset = 1
+        sv_slice = header[1:3]
+    else:
+        prefix = 'G'
+        offset = 0
+        sv_slice = header[0:2]
+    if not sv_slice.strip().isdigit():
+        return None
+    base = 2 + offset
+    try:
+        yy = int(header[base:base+3])
+        year = yy + 2000 if yy < 80 else yy + 1900
+        epoch = (datetime.datetime(
+            year,
+            int(header[base+3:base+6]),
+            int(header[base+6:base+9]),
+            int(header[base+9:base+12]),
+            int(header[base+12:base+15]),
+        ) + datetime.timedelta(seconds=float(header[base+15:base+20])))
+    except (ValueError, IndexError, OverflowError):
+        return None
+    return f'{prefix}{int(sv_slice):02d}', epoch, offset
 
 
 def _parse_rinex2_nav_record(lines):
@@ -94,159 +174,68 @@ def _parse_rinex2_nav_record(lines):
     Handles both GPS (numeric SV) and QZSS (J-prefix) RINEX 2 formats.
     QZSS records have a 1-character offset due to 'J' system identifier.
 
-    Returns: (sv_label, epoch_dt64, field_dict) or None on error.
+    Returns: (sv_label, epoch_dt, field_dict) or None on error.
     """
-    header = lines[0].rstrip('\n')
-
-    # Detect system and SV number
-    sv_char = header[0]
-    if sv_char.isalpha():
-        # QZSS (J), Galileo (E), etc: A1 + I2 format -> +1 offset
-        prefix = sv_char
-        try:
-            sv_num = int(header[1:3])
-        except ValueError:
-            return None
-        offset = 1  # everything shifted by 1 char
-    else:
-        # GPS: I2 format (space-padded number)
-        prefix = 'G'
-        try:
-            sv_num = int(header[0:2])
-        except ValueError:
-            return None
-        offset = 0
-
-    sv_label = f'{prefix}{sv_num:02d}'
-
-    # Parse epoch: YY(I3) MM(I3) DD(I3) HH(I3) MM(I3) SS.S(F5.1)
-    # GPS:  positions 2-4, 5-7, 8-10, 11-13, 14-16, 17-21
-    # QZSS: positions 3-5, 6-8, 9-11, 12-14, 15-17, 18-22 (+1 offset)
-    base = 2 + offset
-    try:
-        yy = int(header[base:base+3])
-        mm = int(header[base+3:base+6])
-        dd = int(header[base+6:base+9])
-        hh = int(header[base+9:base+12])
-        mi = int(header[base+12:base+15])
-        ss = float(header[base+15:base+20])
-
-        year = yy + 2000 if yy < 80 else yy + 1900
-        sec_int = int(ss)
-        usec = int(round((ss - sec_int) * 1e6))
-        epoch = np.datetime64(f'{year:04d}-{mm:02d}-{dd:02d}T{hh:02d}:{mi:02d}:{sec_int:02d}', 'ns')
-        if usec:
-            epoch += np.timedelta64(usec, 'us')
-    except (ValueError, IndexError):
+    meta = _extract_rinex2_meta(lines)
+    if meta is None:
         return None
+    sv_label, epoch, offset = meta
+    header = lines[0].rstrip('\r\n')
 
-    # Parse clock parameters: 3 x D19.12
-    # GPS:  positions 22-40, 41-59, 60-78
-    # QZSS: positions 23-41, 42-60, 61-79 (+1 offset)
+    # Parse clock parameters (3 x D19.12) and 7 data lines
     clk_base = 22 + offset
-    fields = {}
     try:
-        fields['SVclockBias'] = _parse_rinex2_float(header[clk_base:clk_base+19])
-        fields['SVclockDrift'] = _parse_rinex2_float(header[clk_base+19:clk_base+38])
-        fields['SVclockDriftRate'] = _parse_rinex2_float(header[clk_base+38:clk_base+57])
-    except (ValueError, IndexError):
+        fields = {
+            'SVclockBias': _parse_rinex2_float(header[clk_base:clk_base+19]),
+            'SVclockDrift': _parse_rinex2_float(header[clk_base+19:clk_base+38]),
+            'SVclockDriftRate': _parse_rinex2_float(header[clk_base+38:clk_base+57]),
+        }
+        fields.update(_parse_fixed_fields(lines[1:8], RINEX2_NAV_FIELDS, 3 + offset))
+    except (ValueError, IndexError, OverflowError) as e:
+        print(f"  Warning: skipping malformed record {sv_label} @ {epoch}: {e}",
+              file=sys.stderr)
         return None
-
-    # Parse 7 data lines (4 values each, 19 chars per value)
-    # GPS: 3-char indent, QZSS: 4-char indent (same +1 offset)
-    data_indent = 3 + offset
-    field_idx = 0
-    for line in lines[1:8]:
-        line = line.rstrip('\n').ljust(data_indent + 4 * 19)
-        for col in range(4):
-            start = data_indent + col * 19
-            end = start + 19
-            if field_idx < len(RINEX2_NAV_FIELDS):
-                val_str = line[start:end] if end <= len(line) else ''
-                fields[RINEX2_NAV_FIELDS[field_idx]] = _parse_rinex2_float(val_str)
-                field_idx += 1
-
     return sv_label, epoch, fields
 
 
-def parse_rinex2_nav(filepath):
-    """Parse RINEX 2 navigation file manually.
+def parse_rinex2_nav(filepath, systems=None):
+    """Parse RINEX 2 navigation file into per-SV epoch records.
 
-    Returns xarray Dataset compatible with georinex output.
+    Returns dict mapping SV label to sorted list of (epoch_dt, fields), or None.
     """
-    with open(filepath, 'r') as f:
-        all_lines = f.readlines()
+    prefixes = _systems_to_prefixes(systems)
+    by_sv = {}
+    with _open_text(filepath) as f:
+        for line in f:
+            if _is_end_of_header(line):
+                break
+        data_lines = f.readlines()
 
-    # Skip header
-    header_end = 0
-    for i, line in enumerate(all_lines):
-        if 'END OF HEADER' in line:
-            header_end = i + 1
-            break
-
-    data_lines = all_lines[header_end:]
-
-    # Parse all records (8 lines each)
-    records = []
     i = 0
     while i + 7 < len(data_lines):
-        # Check if this looks like a record start
         line = data_lines[i]
-        if len(line.strip()) == 0:
+        if not line.strip():
             i += 1
             continue
-
+        meta = _extract_rinex2_meta(data_lines[i:i+8])
+        if meta is None:
+            i += 1
+            continue
+        if meta[0][0] not in prefixes:
+            i += 8
+            continue
         result = _parse_rinex2_nav_record(data_lines[i:i+8])
         if result:
-            records.append(result)
-            i += 8
-        else:
-            i += 1
+            _record_to_nav(by_sv, *result)
+        i += 8
 
-    if not records:
-        return None
-
-    # Build xarray Dataset
-    all_fields = ['SVclockBias', 'SVclockDrift', 'SVclockDriftRate'] + RINEX2_NAV_FIELDS
-
-    # Get unique SVs and times
-    sv_set = sorted(set(r[0] for r in records))
-    time_set = sorted(set(r[1] for r in records))
-
-    sv_arr = np.array(sv_set)
-    time_arr = np.array(time_set)
-
-    # Create NaN-filled arrays
-    data_vars = {}
-    for field in all_fields:
-        data_vars[field] = (['time', 'sv'],
-                            np.full((len(time_arr), len(sv_arr)), np.nan))
-
-    # Fill in data
-    sv_idx = {sv: i for i, sv in enumerate(sv_set)}
-    time_idx = {t: i for i, t in enumerate(time_set)}
-
-    for sv_label, epoch, fields in records:
-        si = sv_idx[sv_label]
-        ti = time_idx[epoch]
-        for field_name, value in fields.items():
-            if field_name in data_vars:
-                data_vars[field_name][1][ti, si] = value
-
-    ds = xr.Dataset(
-        data_vars=data_vars,
-        coords={'time': time_arr, 'sv': sv_arr},
-    )
-
-    return ds
+    return _finalize_nav(by_sv)
 
 
-# ---- RINEX 3 manual parser (for mixed nav files) ----
+# ---- RINEX 3 / 4 manual parser ----
 
-# Field order is identical to RINEX 2 for GPS/QZSS
 RINEX3_NAV_FIELDS = RINEX2_NAV_FIELDS
 
-# Galileo field order (different from GPS in lines 5-8)
 RINEX3_GAL_FIELDS = [
     'IODnav', 'Crs', 'DeltaN', 'M0',
     'Cuc', 'Eccentricity', 'Cus', 'sqrtA',
@@ -258,139 +247,79 @@ RINEX3_GAL_FIELDS = [
 ]
 
 
-def _parse_rinex3_float(s):
-    """Parse RINEX 3 float value (lowercase or uppercase exponent)."""
-    s = s.strip()
-    if not s:
-        return float('nan')
-    s = s.replace('D', 'E').replace('d', 'e')
-    return float(s)
+def _extract_rinex3_meta(header_line, allowed_systems=None):
+    """Extract (sv_label, epoch_dt) from a RINEX 3/4 record header line."""
+    header = header_line.rstrip('\r\n')
+    if len(header) < 23:
+        return None
+    prefix = header[0]
+    if allowed_systems is not None and prefix not in allowed_systems:
+        return None
+    sv_slice = header[1:3]
+    if not sv_slice.strip().isdigit():
+        return None
+    try:
+        epoch = (datetime.datetime(
+            int(header[4:8]), int(header[9:11]), int(header[12:14]),
+            int(header[15:17]), int(header[18:20]),
+        ) + datetime.timedelta(seconds=int(header[21:23])))
+    except (ValueError, IndexError, OverflowError):
+        return None
+    return f'{prefix}{int(sv_slice):02d}', epoch
 
 
-def _parse_rinex3_nav_record(lines, allowed_systems='GJ',
-                             field_names=None):
-    """Parse one RINEX 3 GPS/QZSS/Galileo navigation record (8 lines).
+def _parse_rinex3_nav_record(lines, allowed_systems='GJ', field_names=None):
+    """Parse one RINEX 3/4 GPS/QZSS/Galileo navigation record (8 lines).
 
-    RINEX 3 format:
-      SV line: X## YYYY MM DD HH MM SS af0(D19.12) af1(D19.12) af2(D19.12)
-      Data lines: 4-char indent, 4 values x 19 chars each
-
-    Returns: (sv_label, epoch_dt64, field_dict) or None on error/skip.
+    Returns: (sv_label, epoch_dt, field_dict) or None on error/skip.
     """
     if field_names is None:
         field_names = RINEX3_NAV_FIELDS
-    header = lines[0].rstrip('\n')
-    if len(header) < 23:
+    meta = _extract_rinex3_meta(lines[0], allowed_systems=allowed_systems)
+    if meta is None:
         return None
+    sv_label, epoch = meta
+    header = lines[0].rstrip('\r\n')
 
-    # System identifier + PRN: X## (e.g. G01, J02, E25, C01)
-    prefix = header[0]
-    if prefix not in allowed_systems:
-        return None
     try:
-        sv_num = int(header[1:3])
-    except ValueError:
+        fields = {
+            'SVclockBias': _parse_rinex2_float(header[23:42]),
+            'SVclockDrift': _parse_rinex2_float(header[42:61]),
+            'SVclockDriftRate': _parse_rinex2_float(header[61:80]),
+        }
+        fields.update(_parse_fixed_fields(lines[1:8], field_names, 4))
+    except (ValueError, IndexError, OverflowError) as e:
+        print(f"  Warning: skipping malformed record {sv_label} @ {epoch}: {e}",
+              file=sys.stderr)
         return None
-    sv_label = f'{prefix}{sv_num:02d}'
-
-    # Parse epoch: YYYY MM DD HH MM SS (fixed columns)
-    try:
-        year = int(header[4:8])
-        mm = int(header[9:11])
-        dd = int(header[12:14])
-        hh = int(header[15:17])
-        mi = int(header[18:20])
-        ss = int(header[21:23])
-        epoch = np.datetime64(f'{year:04d}-{mm:02d}-{dd:02d}T{hh:02d}:{mi:02d}:{ss:02d}', 'ns')
-    except (ValueError, IndexError):
-        return None
-
-    # Parse clock parameters: 3 x D19.12 starting at col 23
-    fields = {}
-    try:
-        fields['SVclockBias'] = _parse_rinex3_float(header[23:42])
-        fields['SVclockDrift'] = _parse_rinex3_float(header[42:61])
-        fields['SVclockDriftRate'] = _parse_rinex3_float(header[61:80])
-    except (ValueError, IndexError):
-        return None
-
-    # Parse 7 data lines (4 values each, 19 chars per value, 4-char indent)
-    field_idx = 0
-    for line in lines[1:8]:
-        line = line.rstrip('\n').ljust(4 + 4 * 19)
-        for col in range(4):
-            start = 4 + col * 19
-            end = start + 19
-            if field_idx < len(field_names):
-                val_str = line[start:end] if end <= len(line) else ''
-                fields[field_names[field_idx]] = _parse_rinex3_float(val_str)
-                field_idx += 1
-
     return sv_label, epoch, fields
 
 
 def _parse_rinex3_glo_record(lines):
-    """Parse one RINEX 3 GLONASS navigation record (4 lines).
+    """Parse one RINEX 3/4 GLONASS navigation record (4 lines).
 
-    RINEX 3 GLONASS format:
-      SV line: R## YYYY MM DD HH MM SS -TauN(D19.12) GammaN(D19.12) MsgFrameTime(D19.12)
-      Data lines (3): 4-char indent, 4 values x 19 chars each
+    Note: multiplies GLONASS X..dZ2 by 1000 (km->m) to match
+    build_mga_glo_eph() expectations.
 
-    Note: georinex multiplies GLONASS X/Y/Z by 1000 (km->m).
-    We follow that convention here for compatibility.
-
-    Returns: (sv_label, epoch_dt64, field_dict) or None on error.
+    Returns: (sv_label, epoch_dt, field_dict) or None on error.
     """
-    header = lines[0].rstrip('\n')
-    if len(header) < 23 or header[0] != 'R':
+    meta = _extract_rinex3_meta(lines[0], allowed_systems='R')
+    if meta is None:
         return None
+    sv_label, epoch = meta
+    header = lines[0].rstrip('\r\n')
 
     try:
-        sv_num = int(header[1:3])
-    except ValueError:
+        fields = {
+            'SVclockBias': _parse_rinex2_float(header[23:42]),
+            'SVrelFreqBias': _parse_rinex2_float(header[42:61]),
+            'MessageFrameTime': _parse_rinex2_float(header[61:80]),
+        }
+        fields.update(_parse_fixed_fields(lines[1:4], RINEX_GLO_FIELDS, 4, glo_scale=True))
+    except (ValueError, IndexError, OverflowError) as e:
+        print(f"  Warning: skipping malformed record {sv_label} @ {epoch}: {e}",
+              file=sys.stderr)
         return None
-    sv_label = f'R{sv_num:02d}'
-
-    # Parse epoch (UTC for GLONASS)
-    try:
-        year = int(header[4:8])
-        mm = int(header[9:11])
-        dd = int(header[12:14])
-        hh = int(header[15:17])
-        mi = int(header[18:20])
-        ss = int(header[21:23])
-        epoch = np.datetime64(f'{year:04d}-{mm:02d}-{dd:02d}T{hh:02d}:{mi:02d}:{ss:02d}', 'ns')
-    except (ValueError, IndexError):
-        return None
-
-    # Clock parameters: -TauN, GammaN, MessageFrameTime
-    fields = {}
-    try:
-        fields['SVclockBias'] = _parse_rinex3_float(header[23:42])
-        fields['SVrelFreqBias'] = _parse_rinex3_float(header[42:61])
-        fields['MessageFrameTime'] = _parse_rinex3_float(header[61:80])
-    except (ValueError, IndexError):
-        return None
-
-    # Parse 3 data lines (4 values each)
-    field_idx = 0
-    for line in lines[1:4]:
-        line = line.rstrip('\n').ljust(4 + 4 * 19)
-        for col in range(4):
-            start = 4 + col * 19
-            end = start + 19
-            if field_idx < len(RINEX_GLO_FIELDS):
-                val_str = line[start:end] if end <= len(line) else ''
-                val = _parse_rinex3_float(val_str)
-                fname = RINEX_GLO_FIELDS[field_idx]
-                # Multiply position/velocity/acceleration by 1000 (km->m)
-                # to match georinex convention
-                if fname in ('X', 'Y', 'Z', 'dX', 'dY', 'dZ',
-                             'dX2', 'dY2', 'dZ2'):
-                    val = val * 1000.0
-                fields[fname] = val
-                field_idx += 1
-
     return sv_label, epoch, fields
 
 
@@ -399,12 +328,14 @@ def _detect_rinex_version(filepath):
 
     Returns (major_version, file_type) e.g. (3, 'MIXED') or (2, 'GPS').
     """
-    with open(filepath) as f:
+    with _open_text(filepath) as f:
         line = f.readline()
     version_str = line[0:9].strip()
     try:
         version = float(version_str)
     except ValueError:
+        return 0, 'UNKNOWN'
+    if not math.isfinite(version) or version < 2:
         return 0, 'UNKNOWN'
     major = int(version)
 
@@ -420,157 +351,114 @@ def _detect_rinex_version(filepath):
     return major, file_type
 
 
-def parse_rinex3_nav(filepath, systems='GJ'):
-    """Parse RINEX 3 navigation file manually, extracting only specified systems.
+_RECORD_LINES = {'G': 8, 'J': 8, 'R': 4, 'E': 8, 'C': 8, 'I': 8, 'S': 4}
+_RINEX4_EPH_TYPES = {
+    'G': ('', 'LNAV'),
+    'J': ('', 'LNAV'),
+    'R': ('', 'FDMA'),
+    'E': ('', 'INAV', 'FNAV'),
+}
 
-    Supports GPS (G), QZSS (J), GLONASS (R), and Galileo (E) records.
-    GPS/QZSS/Galileo records are 8 lines; GLONASS records are 4 lines.
 
-    Returns xarray Dataset compatible with georinex output, or None.
-    """
-    # Record line counts per GNSS system
-    RECORD_LINES = {'G': 8, 'J': 8, 'R': 4,
-                    'E': 8, 'C': 8, 'I': 8, 'S': 4}
-
-    with open(filepath, 'r') as f:
-        all_lines = f.readlines()
-
-    # Skip header
-    header_end = 0
-    for i, line in enumerate(all_lines):
-        if 'END OF HEADER' in line:
-            header_end = i + 1
-            break
-
-    data_lines = all_lines[header_end:]
-
-    # Separate records by field structure (GPS/QZSS, GLONASS, Galileo)
-    gj_records = []
-    glo_records = []
-    gal_records = []
-    i = 0
-    while i < len(data_lines):
-        line = data_lines[i]
-        if len(line) < 4 or not line[0].isalpha() or not line[1:3].strip().isdigit():
-            i += 1
+def _iter_rinex3_blocks(f):
+    """Yield (sys_char, block_lines) for RINEX 3 navigation records."""
+    for line in f:
+        if len(line) < 23:
             continue
-
         sys_char = line[0]
-        n_lines = RECORD_LINES.get(sys_char, 8)
-
-        if sys_char not in systems:
-            # Skip this record
-            i += n_lines
+        if sys_char not in _RECORD_LINES or not line[1:3].strip().isdigit():
             continue
+        n_lines = _RECORD_LINES[sys_char]
+        yield sys_char, line, n_lines
 
-        if i + n_lines - 1 < len(data_lines):
-            if sys_char == 'R':
-                result = _parse_rinex3_glo_record(data_lines[i:i+n_lines])
-                if result:
-                    glo_records.append(result)
-            elif sys_char == 'E':
-                result = _parse_rinex3_nav_record(
-                    data_lines[i:i+n_lines], systems,
-                    field_names=RINEX3_GAL_FIELDS)
-                if result:
-                    gal_records.append(result)
-            elif sys_char in ('G', 'J'):
-                result = _parse_rinex3_nav_record(data_lines[i:i+n_lines], systems)
-                if result:
-                    gj_records.append(result)
-            i += n_lines
+
+def _parse_rinex4_blocks(f, prefixes, by_sv):
+    """Stream RINEX 4 body records framed on '> ' markers."""
+    current_meta = None
+    body = []
+
+    def _flush():
+        if current_meta is None:
+            return
+        rtype, sys_char, msg_type = current_meta
+        if rtype != 'EPH' or sys_char not in prefixes:
+            return
+        if msg_type not in _RINEX4_EPH_TYPES.get(sys_char, ()):
+            return
+        rec = [ln for ln in body if ln.strip()]
+        if sys_char == 'R' and len(rec) >= 4:
+            res = _parse_rinex3_glo_record(rec[:4])
+        elif sys_char == 'E' and len(rec) >= 8:
+            res = _parse_rinex3_nav_record(rec[:8], prefixes, RINEX3_GAL_FIELDS)
+        elif sys_char in ('G', 'J') and len(rec) >= 8:
+            res = _parse_rinex3_nav_record(rec[:8], prefixes)
         else:
-            break
+            res = None
+        if res:
+            _record_to_nav(by_sv, *res)
 
-    datasets = []
+    for line in f:
+        if line.startswith('>'):
+            _flush()
+            body = []
+            tok = line[1:].split()
+            rtype = tok[0] if tok else ''
+            sv_tok = tok[1] if len(tok) > 1 else ''
+            msg_type = tok[2] if len(tok) > 2 else ''
+            current_meta = (rtype, sv_tok[:1], msg_type)
+        elif current_meta is not None:
+            body.append(line)
+    _flush()
 
-    # Build GPS/QZSS dataset
-    if gj_records:
-        all_fields = ['SVclockBias', 'SVclockDrift', 'SVclockDriftRate'] + RINEX3_NAV_FIELDS
-        sv_set = sorted(set(r[0] for r in gj_records))
-        time_set = sorted(set(r[1] for r in gj_records))
-        sv_arr = np.array(sv_set)
-        time_arr = np.array(time_set)
-        data_vars = {}
-        for field in all_fields:
-            data_vars[field] = (['time', 'sv'],
-                                np.full((len(time_arr), len(sv_arr)), np.nan))
-        sv_idx = {sv: i for i, sv in enumerate(sv_set)}
-        time_idx = {t: i for i, t in enumerate(time_set)}
-        for sv_label, epoch, fields in gj_records:
-            si = sv_idx[sv_label]
-            ti = time_idx[epoch]
-            for field_name, value in fields.items():
-                if field_name in data_vars:
-                    data_vars[field_name][1][ti, si] = value
-        datasets.append(xr.Dataset(
-            data_vars=data_vars,
-            coords={'time': time_arr, 'sv': sv_arr},
-        ))
 
-    # Build Galileo dataset
-    if gal_records:
-        all_gal_fields = (['SVclockBias', 'SVclockDrift',
-                           'SVclockDriftRate'] + RINEX3_GAL_FIELDS)
-        sv_set = sorted(set(r[0] for r in gal_records))
-        time_set = sorted(set(r[1] for r in gal_records))
-        sv_arr = np.array(sv_set)
-        time_arr = np.array(time_set)
-        data_vars = {}
-        for field in all_gal_fields:
-            data_vars[field] = (['time', 'sv'],
-                                np.full((len(time_arr), len(sv_arr)), np.nan))
-        sv_idx = {sv: i for i, sv in enumerate(sv_set)}
-        time_idx = {t: i for i, t in enumerate(time_set)}
-        # I/NAV and F/NAV records share the epoch; write I/NAV (E1-B or E5b-I,
-        # see _is_inav) last so it wins over F/NAV regardless of file order.
-        gal_records = sorted(gal_records,
-                             key=lambda r: _is_inav(r[2].get('DataSrc') or 0))
-        for sv_label, epoch, fields in gal_records:
-            si = sv_idx[sv_label]
-            ti = time_idx[epoch]
-            for field_name, value in fields.items():
-                if field_name in data_vars:
-                    data_vars[field_name][1][ti, si] = value
-        datasets.append(xr.Dataset(
-            data_vars=data_vars,
-            coords={'time': time_arr, 'sv': sv_arr},
-        ))
+def parse_rinex3_nav(filepath, systems='GJRE'):
+    """Parse RINEX 3 or 4 navigation file, extracting only specified systems.
 
-    # Build GLONASS dataset
-    if glo_records:
-        all_glo_fields = ['SVclockBias', 'SVrelFreqBias',
-                          'MessageFrameTime'] + RINEX_GLO_FIELDS
-        sv_set = sorted(set(r[0] for r in glo_records))
-        time_set = sorted(set(r[1] for r in glo_records))
-        sv_arr = np.array(sv_set)
-        time_arr = np.array(time_set)
-        data_vars = {}
-        for field in all_glo_fields:
-            data_vars[field] = (['time', 'sv'],
-                                np.full((len(time_arr), len(sv_arr)), np.nan))
-        sv_idx = {sv: i for i, sv in enumerate(sv_set)}
-        time_idx = {t: i for i, t in enumerate(time_set)}
-        for sv_label, epoch, fields in glo_records:
-            si = sv_idx[sv_label]
-            ti = time_idx[epoch]
-            for field_name, value in fields.items():
-                if field_name in data_vars:
-                    data_vars[field_name][1][ti, si] = value
-        datasets.append(xr.Dataset(
-            data_vars=data_vars,
-            coords={'time': time_arr, 'sv': sv_arr},
-        ))
+    Supports GPS (G), QZSS (J), GLONASS (R), and Galileo (E) broadcast records.
 
-    if not datasets:
-        return None
+    Returns dict mapping SV label to sorted list of (epoch_dt, fields), or None.
+    """
+    prefixes = _systems_to_prefixes(systems)
+    by_sv = {}
 
-    if len(datasets) == 1:
-        return datasets[0]
+    with _open_text(filepath) as f:
+        first_line = f.readline()
+        try:
+            ver = float(first_line[0:9].strip())
+            major_ver = int(ver) if math.isfinite(ver) else 3
+        except (ValueError, OverflowError):
+            major_ver = 3
+        if not _is_end_of_header(first_line):
+            for line in f:
+                if _is_end_of_header(line):
+                    break
 
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore')
-        return xr.merge(datasets, join='outer')
+        if major_ver >= 4:
+            _parse_rinex4_blocks(f, prefixes, by_sv)
+        else:
+            for sys_char, header_line, n_lines in _iter_rinex3_blocks(f):
+                if sys_char not in prefixes:
+                    for _ in range(n_lines - 1):
+                        next(f, None)
+                    continue
+                block = [header_line]
+                for _ in range(n_lines - 1):
+                    nxt = next(f, None)
+                    if nxt is None:
+                        break
+                    block.append(nxt)
+                if len(block) < n_lines:
+                    break
+                if sys_char == 'R':
+                    res = _parse_rinex3_glo_record(block)
+                elif sys_char == 'E':
+                    res = _parse_rinex3_nav_record(block, prefixes, RINEX3_GAL_FIELDS)
+                else:
+                    res = _parse_rinex3_nav_record(block, prefixes)
+                if res:
+                    _record_to_nav(by_sv, *res)
+
+    return _finalize_nav(by_sv)
 
 
 GAL_INAV_MASK = 0x05  # DataSrc bit 0: I/NAV E1-B, bit 2: I/NAV E5b-I (bit 1: F/NAV E5a-I)
@@ -578,87 +466,29 @@ GAL_INAV_MASK = 0x05  # DataSrc bit 0: I/NAV E1-B, bit 2: I/NAV E5b-I (bit 1: F/
 
 def _is_inav(datasrc):
     """True for a Galileo DataSrc value of an I/NAV record (E1-B or E5b-I)."""
-    return not math.isnan(datasrc) and (int(datasrc) & GAL_INAV_MASK) != 0
-
-
-def _inav_mask(ds):
-    """True where the record's DataSrc marks an I/NAV record (E1-B or E5b-I)."""
-    v = np.asarray(ds['DataSrc'].values, dtype=float)
-    out = np.zeros(v.shape, dtype=bool)
-    ok = ~np.isnan(v)
-    out[ok] = (v[ok].astype(np.int64) & GAL_INAV_MASK) != 0
-    return out
-
-
-def _deduplicate_galileo_svs(nav_gal):
-    """Keep one Galileo record per SV and epoch, preferring I/NAV.
-
-    georinex puts a second record with the same epoch (I/NAV and F/NAV are both
-    broadcast) into an extra SV named e.g. E01_1, in file order. That order can
-    change from one epoch to the next, so the choice has to be made per epoch:
-    where the base SV holds F/NAV and the duplicate holds I/NAV, the I/NAV
-    record is taken. Afterwards epochs that only have F/NAV are dropped for SVs
-    that have any I/NAV record, because MGA-GAL-EPH carries the I/NAV clock
-    (E1/E5b) and BGD. SVs with F/NAV data only are kept as they are.
-    """
-    svs = [str(s) for s in nav_gal.coords['sv'].values]
-    has_dsrc = 'DataSrc' in nav_gal.data_vars
-    suffixed = {}
-    for sv in svs:
-        if '_' in sv:
-            suffixed.setdefault(sv.split('_')[0], []).append(sv)
-
-    drop_svs = []
-    rename_svs = {}
-    for base, dups in suffixed.items():
-        if base not in svs:
-            rename_svs[dups[0]] = base
-            drop_svs.extend(dups[1:])
-            continue
-        if has_dsrc:
-            merged = nav_gal.sel(sv=base)
-            for dup in dups:
-                other = nav_gal.sel(sv=dup)
-                take = _inav_mask(other) & ~_inav_mask(merged)
-                cond = xr.DataArray(~take, dims=merged['DataSrc'].dims,
-                                    coords={d: merged.coords[d] for d in merged['DataSrc'].dims})
-                merged = merged.where(cond, other)
-            for var in nav_gal.data_vars:
-                if 'sv' in nav_gal[var].dims:
-                    nav_gal[var].loc[{"sv": base}] = merged[var].values
-        drop_svs.extend(dups)
-
-    if drop_svs:
-        nav_gal = nav_gal.sel(sv=[sv for sv in svs if sv not in drop_svs])
-    if rename_svs:
-        nav_gal = nav_gal.assign_coords(sv=[rename_svs.get(str(sv), str(sv)) for sv in nav_gal.coords['sv'].values])
-
-    if has_dsrc:
-        for sv in [str(s) for s in nav_gal.coords['sv'].values]:
-            d = nav_gal.sel(sv=sv)
-            inav = _inav_mask(d)
-            if inav.any():
-                fnav_only = ~inav & ~np.isnan(np.asarray(d['DataSrc'].values, dtype=float))
-                if fnav_only.any():
-                    for var in nav_gal.data_vars:
-                        if 'sv' in nav_gal[var].dims and np.issubdtype(nav_gal[var].dtype, np.floating):
-                            vals = nav_gal[var].sel(sv=sv).values.copy()
-                            vals[fnav_only] = np.nan
-                            nav_gal[var].loc[{"sv": sv}] = vals
-    return nav_gal
+    return math.isfinite(datasrc) and (int(datasrc) & GAL_INAV_MASK) != 0
 
 
 # Per-constellation valid u-blox MGA svId ranges (GLONASS slot is a 5-bit field: 1-31).
 _SV_RANGES = {'G': (1, 32), 'J': (1, 10), 'R': (1, 31), 'E': (1, 36)}
 _SV_SYSTEMS = {'G': 'GPS', 'J': 'QZSS', 'R': 'GLO', 'E': 'GAL'}
+_SYSTEM_TO_PREFIX = {v: k for k, v in _SV_SYSTEMS.items()}
 _SV_LABEL_RE = re.compile(r'([GJRE])([0-9]{2})')
+
+
+def _systems_to_prefixes(systems):
+    """Convert None, system-name set (e.g. {'GPS', 'GAL'}), or prefix string to prefix chars."""
+    if systems is None:
+        return 'GJRE'
+    if isinstance(systems, str):
+        return systems
+    return ''.join(_SYSTEM_TO_PREFIX.get(s, s if s in _SV_SYSTEMS else '') for s in systems)
 
 
 def parse_sv_label(sv_label, *, systems=None, warn=False):
     """Parse a plain SV label (e.g. 'R03') into (prefix, sv_num), or None if invalid.
 
-    Rejects georinex '_N' duplicate suffixes (which int() would otherwise mis-parse
-    because Python treats '_' as a numeric separator) and out-of-range svIds.
+    Rejects suffixed labels (such as '_N') and out-of-range svIds.
     """
     m = _SV_LABEL_RE.fullmatch(str(sv_label))
     if m is None:
@@ -675,153 +505,58 @@ def parse_sv_label(sv_label, *, systems=None, warn=False):
     return prefix, sv_num
 
 
-def _deduplicate_suffixed_svs(nav):
-    """Drop georinex '_N' duplicate-record labels (e.g. 'R03_1', 'G05_1')."""
-    if 'sv' not in nav.coords:
-        return nav
-    svs = [str(s) for s in nav.coords['sv'].values]
-    keep = [sv for sv in svs if '_' not in sv]
-    if len(keep) != len(svs):
-        nav = nav.sel(sv=keep)
-    return nav
+def load_rinex_nav(filepath, systems=None):
+    """Load RINEX 2/3/4 navigation file into per-SV epoch records.
 
-
-def load_rinex_nav(filepath):
-    """Load RINEX navigation file, with fallback for formats georinex can't handle.
-
-    Supports:
-      - RINEX 2.x GPS-only files (e.g. brdc0380.26n from QZSS Japan)
-      - RINEX 2.x QZSS-only files (e.g. brdc0380.26q from QZSS Japan)
-      - RINEX 3.x mixed multi-GNSS files (e.g. BRDC00WRD from IGS)
-      - GLONASS (R##) from RINEX 3.x mixed files
-      - Galileo (E##) from RINEX 3.x mixed files
-
-    Returns xarray Dataset with GPS (G##), QZSS (J##), GLONASS (R##),
-    and/or Galileo (E##) satellites.
+    Returns dict mapping SV label ('G##', 'J##', 'R##', 'E##') to sorted
+    list of (epoch_dt, fields_dict) tuples (or {} when valid RINEX matches nothing).
     """
+    prefixes = _systems_to_prefixes(systems)
     major_ver, _ = _detect_rinex_version(filepath)
+    if major_ver < 2:
+        raise RuntimeError(f"Could not parse {filepath} (unsupported RINEX format)")
 
     if major_ver >= 3:
-        # RINEX 3: try georinex with system filter first
-        parts = []
-
-        # Try GPS+QZSS combined (fastest if it works)
-        nav_gj = None
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter('ignore')
-                nav_gj = _deduplicate_suffixed_svs(gr.load(filepath, use='GJ'))
-            if len(nav_gj.coords.get('sv', [])) == 0:
-                nav_gj = None
-        except Exception:
-            nav_gj = None
-
-        if nav_gj is None:
-            # Combined failed -- try G and J separately
-            for sys_char in ('G', 'J'):
-                nav_sys = None
-                try:
-                    with warnings.catch_warnings():
-                        warnings.simplefilter('ignore')
-                        nav_sys = _deduplicate_suffixed_svs(gr.load(filepath, use=sys_char))
-                    if len(nav_sys.coords.get('sv', [])) == 0:
-                        nav_sys = None
-                except Exception:
-                    nav_sys = None
-                if nav_sys is None:
-                    nav_sys = parse_rinex3_nav(filepath, systems=sys_char)
-                if nav_sys is not None:
-                    parts.append(nav_sys)
-        else:
-            parts.append(nav_gj)
-
-        # GLONASS: try georinex first, fall back to manual parser
-        nav_glo = None
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter('ignore')
-                nav_glo = _deduplicate_suffixed_svs(gr.load(filepath, use='R'))
-            if len(nav_glo.coords.get('sv', [])) == 0:
-                nav_glo = None
-        except Exception:
-            nav_glo = None
-        if nav_glo is None:
-            nav_glo = parse_rinex3_nav(filepath, systems='R')
-        if nav_glo is not None:
-            parts.append(nav_glo)
-
-        # Galileo: try georinex first, fall back to manual parser
-        nav_gal = None
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter('ignore')
-                nav_gal = gr.load(filepath, use='E')
-            if len(nav_gal.coords.get('sv', [])) == 0:
-                nav_gal = None
-        except Exception:
-            nav_gal = None
-        if nav_gal is not None:
-            nav_gal = _deduplicate_galileo_svs(nav_gal)
-        if nav_gal is None:
-            nav_gal = parse_rinex3_nav(filepath, systems='E')
-            if nav_gal is not None:
-                nav_gal = _deduplicate_galileo_svs(nav_gal)
-        if nav_gal is not None:
-            parts.append(nav_gal)
-
-        if parts:
-            if len(parts) == 1:
-                nav = parts[0]
-            else:
-                with warnings.catch_warnings():
-                    warnings.simplefilter('ignore')
-                    nav = xr.merge(parts, join='outer')
-            if len(nav.coords.get('sv', [])) > 0:
-                return nav
-
-        # Everything failed -- try full manual parser for all systems
-        nav = parse_rinex3_nav(filepath, systems='GJRE')
-        if nav is not None and len(nav.coords.get('sv', [])) > 0:
-            return nav
-
+        nav = parse_rinex3_nav(filepath, systems=prefixes)
     else:
-        # RINEX 2: try georinex first
-        try:
-            nav = _deduplicate_suffixed_svs(gr.load(filepath))
-            svs = nav.coords.get('sv', [])
-            times = nav.coords.get('time', [])
-            if len(svs) > 0 and len(times) > 0:
-                return nav
-        except Exception:
-            pass
+        nav = parse_rinex2_nav(filepath, systems=prefixes)
 
-        # Fallback: manual RINEX 2 parser
-        nav = parse_rinex2_nav(filepath)
-        if nav is not None:
-            return nav
-
-    raise RuntimeError(f"Could not parse {filepath} (unsupported RINEX format)")
+    return nav or {}
 
 
 # ---- GPS time utilities ----
 
 # GPS epoch: January 6, 1980 00:00:00 UTC
-GPS_EPOCH = np.datetime64('1980-01-06T00:00:00', 'ns')
+GPS_EPOCH = datetime.datetime(1980, 1, 6, 0, 0, 0)
 SECONDS_PER_WEEK = 604800
 
 
-def datetime64_to_gps_seconds(dt64):
-    """Convert numpy datetime64 to total GPS seconds since epoch."""
-    delta = (dt64 - GPS_EPOCH) / np.timedelta64(1, 's')
-    return float(delta)
+def datetime_to_gps_seconds(dt):
+    """Convert datetime.datetime to total GPS seconds since epoch."""
+    return (dt - GPS_EPOCH).total_seconds()
 
 
-def datetime64_to_gps_week_toc(dt64):
-    """Convert datetime64 to (gps_week, toc_seconds_of_week)."""
-    total_secs = datetime64_to_gps_seconds(dt64)
+def datetime_to_gps_week_toc(dt):
+    """Convert datetime.datetime to (gps_week, toc_seconds_of_week)."""
+    total_secs = datetime_to_gps_seconds(dt)
     week = int(total_secs // SECONDS_PER_WEEK)
     toc = total_secs - week * SECONDS_PER_WEEK
     return week, toc
+
+
+def _parse_iso_datetime(s):
+    """Parse an ISO-8601 date or datetime string into a naive UTC datetime."""
+    s = s.strip()
+    if s.endswith(('Z', 'z')):
+        s = s[:-1] + '+00:00'
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+    except ValueError:
+        d = datetime.date.fromisoformat(s)
+        return datetime.datetime(d.year, d.month, d.day)
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    return dt
 
 
 # ---- UBX message construction ----
@@ -850,7 +585,7 @@ URA_TABLE = [2.4, 3.4, 4.85, 6.85, 9.65, 13.65, 24, 48,
 
 def ura_meters_to_index(ura_m):
     """Convert URA accuracy in meters to URA index (0-15)."""
-    if np.isnan(ura_m):
+    if math.isnan(ura_m):
         return 0
     for i, threshold in enumerate(URA_TABLE):
         if ura_m <= threshold:
@@ -868,7 +603,7 @@ def sisa_meters_to_index(sisa_m):
       Index 100-125: 200-600 cm in 16 cm steps
       Index 255:    NAPA (No Accuracy Prediction Available)
     """
-    if np.isnan(sisa_m):
+    if math.isnan(sisa_m):
         return 255  # NAPA
     sisa_cm = sisa_m * 100.0
     if sisa_cm < 0:
@@ -946,7 +681,7 @@ def rinex_epoch_to_mga_eph(sv_id, epoch_data, toc_seconds):
 
     # FitInterval: 0 = 4h, 1 = >4h
     fit_intvl = epoch_data.get('FitIntvl', 4.0)
-    fit_interval = 0 if (np.isnan(fit_intvl) or fit_intvl <= 4.0) else 1
+    fit_interval = 0 if (math.isnan(fit_intvl) or fit_intvl <= 4.0) else 1
 
     # Time fields: seconds -> /16
     toc_raw = scale_unsigned(toc_seconds, 16, 16)
@@ -1308,7 +1043,7 @@ def parse_rinex_header(path):
     Returns dict with keys like 'GPSA', 'GPSB', 'GPUT', 'QZSA', 'QZSB', 'QZUT', 'LEAP'.
     """
     params = {}
-    with open(path) as f:
+    with _open_text(path) as f:
         for line in f:
             label = line[60:].strip()
             if label == 'END OF HEADER':
@@ -1366,7 +1101,7 @@ def parse_rinex4_records(path):
     """
     params = {}
     newest = {}
-    with open(path) as f:
+    with _open_text(path) as f:
         try:
             if float(f.readline()[:9]) < 4:
                 return params
@@ -1514,8 +1249,8 @@ def build_mga_glo_eph(sv_id, epoch_vals, epoch_time):
 
     Args:
         sv_id: GLONASS slot number (1-31)
-        epoch_vals: dict of GLONASS ephemeris values (georinex convention)
-        epoch_time: numpy datetime64 of the epoch (UTC)
+        epoch_vals: dict of GLONASS ephemeris values (meters/seconds convention)
+        epoch_time: datetime.datetime of the epoch (UTC)
     Returns:
         bytes: complete UBX message
     """
@@ -1544,15 +1279,10 @@ def build_mga_glo_eph(sv_id, epoch_vals, epoch_time):
     ddz_raw = max(-128, min(127, round(ddz_kms2 / 2**-30)))
 
     # tb: epoch (UTC) -> Moscow time (UTC+3) -> 15-minute interval index
-    ts = (epoch_time - np.datetime64('1970-01-01T00:00:00', 'ns')) / np.timedelta64(1, 's')
-    total_seconds = int(ts)
-    utc_hour = (total_seconds % 86400) // 3600
-    utc_min = (total_seconds % 3600) // 60
-    moscow_min = (utc_hour + 3) * 60 + utc_min  # Moscow = UTC + 3h
+    moscow_min = (epoch_time.hour + 3) * 60 + epoch_time.minute  # Moscow = UTC + 3h
     if moscow_min >= 1440:
         moscow_min -= 1440  # Day wrap
-    tb_raw = moscow_min // 15
-    tb_raw = min(255, max(0, tb_raw))
+    tb_raw = min(255, max(0, moscow_min // 15))
 
     # gamma: SVrelFreqBias (dimensionless) -> I2 scaled 2^-40
     gamma = epoch_vals.get('SVrelFreqBias', 0.0)
@@ -1612,7 +1342,7 @@ def build_mga_glo_eph(sv_id, epoch_vals, epoch_time):
     return create_ubx_message(0x13, 0x06, payload)
 
 
-def _compute_glonass_day_number(dt64):
+def _compute_glonass_day_number(dt):
     """Compute GLONASS day number N within 4-year cycle.
 
     The GLONASS 4-year cycle starts on Jan 1 of each leap year:
@@ -1620,18 +1350,10 @@ def _compute_glonass_day_number(dt64):
 
     N = 1 on Jan 1 of the leap year.
     """
-    ts = (dt64 - np.datetime64('1970-01-01T00:00:00', 'ns')) / np.timedelta64(1, 's')
-    from datetime import datetime as dt_cls, timezone as tz
-    utc_dt = dt_cls.fromtimestamp(int(ts), tz=tz.utc)
-
-    # Find the start of current 4-year cycle (nearest leap year <= current year)
-    year = utc_dt.year
-    cycle_start_year = year - (year % 4)
-    cycle_start = dt_cls(cycle_start_year, 1, 1, tzinfo=tz.utc)
-
-    # Day number (1-indexed)
-    day_num = (utc_dt - cycle_start).days + 1
-    return day_num
+    utc_dt = dt.replace(tzinfo=None)
+    cycle_start_year = utc_dt.year - (utc_dt.year % 4)
+    cycle_start = datetime.datetime(cycle_start_year, 1, 1)
+    return (utc_dt - cycle_start).days + 1
 
 
 def build_mga_glo_timeoffset(glut=None, glgp=None, epoch_time=None):
@@ -1640,7 +1362,7 @@ def build_mga_glo_timeoffset(glut=None, glgp=None, epoch_time=None):
     Args:
         glut: dict with 'a0' (tauC, GLONASS-UTC offset in seconds), or None
         glgp: dict with 'a0' (tauGps, GLONASS-GPS offset in seconds), or None
-        epoch_time: numpy datetime64 for computing day number N
+        epoch_time: datetime.datetime for computing day number N
     Returns:
         bytes: complete UBX message
     """
@@ -1755,59 +1477,68 @@ def build_mga_gal_utc(gaut, leap_seconds, leap_future=None):
 
 # ---- Epoch selection ----
 
-def select_best_epoch(sv_data, target_time=None, max_age_hours=4.0, sentinel=None):
+def select_best_epoch(sv_records, target_time=None, max_age_hours=4.0, sentinel=None):
     """Select the best ephemeris epoch for a satellite.
 
     Args:
-        sv_data: xarray Dataset for one SV (all epochs)
-        target_time: numpy datetime64 target time (default: latest available)
+        sv_records: list of (epoch_dt, fields_dict) tuples for one SV
+        target_time: datetime.datetime target time (default: latest available)
         max_age_hours: maximum age in hours (default: 4.0, standard ephemeris validity)
         sentinel: field name to check for valid data (default: auto-detect)
 
     Returns:
-        (time_index, epoch_time) or None if no valid epoch found
+        (index, epoch_time) or None if no valid epoch found
     """
-    # Determine which field indicates valid data
+    if not sv_records:
+        return None
+
     if sentinel is None:
-        if 'sqrtA' in sv_data.data_vars:
+        if any('sqrtA' in fields for _, fields in sv_records):
             sentinel = 'sqrtA'
-        elif 'X' in sv_data.data_vars:
+        elif any('X' in fields for _, fields in sv_records):
             sentinel = 'X'
         else:
             return None
-    valid_mask = ~np.isnan(sv_data[sentinel].values)
-    valid_indices = np.where(valid_mask)[0]
 
-    if len(valid_indices) == 0:
+    valid = [
+        (i, ep) for i, (ep, fields) in enumerate(sv_records)
+        if sentinel in fields and math.isfinite(fields[sentinel])
+    ]
+    if not valid:
         return None
-
-    times = sv_data.coords['time'].values
 
     if target_time is None:
-        # Use the latest epoch
-        idx = valid_indices[-1]
-        return idx, times[idx]
+        return max(valid, key=lambda item: item[1])
 
-    # Find closest epoch to target_time, within max_age_hours
-    valid_times = times[valid_indices]
-    deltas = np.abs(valid_times - target_time) / np.timedelta64(1, 'h')
-    best_offset = np.argmin(deltas)
-
-    if deltas[best_offset] > max_age_hours:
+    best_idx, best_ep = min(
+        valid,
+        key=lambda item: (abs((item[1] - target_time).total_seconds()), item[1]),
+    )
+    if abs((best_ep - target_time).total_seconds()) / 3600.0 > max_age_hours:
         return None
-
-    idx = valid_indices[best_offset]
-    return idx, times[idx]
+    return best_idx, best_ep
 
 
 # ---- Main conversion logic ----
 
+def _encode_eph_message(prefix, sv_id, epoch_vals, epoch_time):
+    """Encode one ephemeris record dict into a complete UBX MGA-*-EPH frame."""
+    if prefix == 'R':
+        return build_mga_glo_eph(sv_id, epoch_vals, epoch_time)
+    if prefix == 'E':
+        _, toc_seconds = datetime_to_gps_week_toc(epoch_time)
+        return convert_gal_epoch(sv_id, epoch_vals, toc_seconds)
+    msg_id = 0x05 if prefix == 'J' else 0x00
+    _, toc_seconds = datetime_to_gps_week_toc(epoch_time)
+    return convert_epoch(sv_id, epoch_vals, toc_seconds, msg_id)
+
+
 def convert_rinex(nav, target_time=None, max_age_hours=4.0, systems=None):
-    """Convert RINEX navigation data to list of UBX MGA-EPH messages.
+    """Convert parsed RINEX navigation data to list of UBX MGA-EPH messages.
 
     Args:
-        nav: xarray Dataset from georinex
-        target_time: target time for epoch selection (datetime64)
+        nav: dict mapping SV label to sorted list of (epoch_dt, fields_dict)
+        target_time: target time for epoch selection (datetime.datetime)
         max_age_hours: maximum ephemeris age
         systems: set of systems to include, e.g. {'GPS', 'QZSS', 'GLO', 'GAL'}
                  (default: all)
@@ -1818,69 +1549,31 @@ def convert_rinex(nav, target_time=None, max_age_hours=4.0, systems=None):
     if systems is None:
         systems = {'GPS', 'QZSS', 'GLO', 'GAL'}
 
-    svs = [str(s) for s in nav.coords['sv'].values]
     messages = []
-
-    for sv_label in sorted(svs):
+    for sv_label in sorted(nav):
         parsed = parse_sv_label(sv_label, systems=systems, warn=True)
         if parsed is None:
             continue
-        prefix, sv_num = parsed
-
-        # Determine GNSS system and conversion path
-        if prefix == 'G' and 'GPS' in systems:
-            gnss = 'GPS'
-            msg_id = 0x00  # MGA-GPS-EPH
-            sv_id = sv_num  # 1-32
-        elif prefix == 'J' and 'QZSS' in systems:
-            gnss = 'QZSS'
-            msg_id = 0x05  # MGA-QZSS-EPH
-            sv_id = sv_num  # 1-10
-        elif prefix == 'R' and 'GLO' in systems:
-            gnss = 'GLO'
-            sv_id = sv_num  # 1-31
-        elif prefix == 'E' and 'GAL' in systems:
-            gnss = 'GAL'
-            sv_id = sv_num  # 1-36
-        else:
-            continue
-
-        sv_data = nav.sel(sv=sv_label)
+        prefix, sv_id = parsed
 
         # GLONASS ephemeris has shorter validity (~30 min updates)
-        if gnss == 'GLO':
-            age = min(max_age_hours, 1.0)
-            sentinel = 'X'
-        else:
-            age = max_age_hours
-            sentinel = 'sqrtA'
-        result = select_best_epoch(sv_data, target_time, age, sentinel=sentinel)
+        age = min(max_age_hours, 1.0) if prefix == 'R' else max_age_hours
+        sentinel = 'X' if prefix == 'R' else 'sqrtA'
+        result = select_best_epoch(nav[sv_label], target_time, age, sentinel=sentinel)
         if result is None:
             continue
 
         idx, epoch_time = result
-
-        # Extract field values for this epoch
-        epoch_vals = {}
-        for var in nav.data_vars:
-            val = float(sv_data[var].values[idx])
-            if np.isnan(val):
-                epoch_vals[var] = 0.0  # Default NaN fields to 0
-            else:
-                epoch_vals[var] = val
+        _, raw_fields = nav[sv_label][idx]
+        epoch_vals = {
+            var: (0.0 if not math.isfinite(val) else val)
+            for var, val in raw_fields.items()
+        }
 
         try:
-            if gnss == 'GLO':
-                ubx_msg = build_mga_glo_eph(sv_id, epoch_vals, epoch_time)
-            elif gnss == 'GAL':
-                _, toc_seconds = datetime64_to_gps_week_toc(epoch_time)
-                ubx_msg = convert_gal_epoch(sv_id, epoch_vals, toc_seconds)
-            else:
-                # GPS / QZSS -- Keplerian ephemeris
-                _, toc_seconds = datetime64_to_gps_week_toc(epoch_time)
-                ubx_msg = convert_epoch(sv_id, epoch_vals, toc_seconds, msg_id)
+            ubx_msg = _encode_eph_message(prefix, sv_id, epoch_vals, epoch_time)
             messages.append((sv_label, ubx_msg, epoch_time, epoch_vals))
-        except (ValueError, struct.error) as e:
+        except (ValueError, OverflowError, struct.error) as e:
             print(f"  Warning: failed to convert {sv_label}: {e}", file=sys.stderr)
 
     return messages
@@ -1927,7 +1620,7 @@ Examples:
     target_time = None
     if args.time:
         try:
-            target_time = np.datetime64(args.time)
+            target_time = _parse_iso_datetime(args.time)
         except ValueError:
             print(f"Error: invalid time format: {args.time}", file=sys.stderr)
             sys.exit(1)
@@ -1937,95 +1630,61 @@ Examples:
     all_headers = {}  # Merged RINEX header params from all input files
 
     for input_file in args.input:
-        with _open_rinex(input_file) as rinex_path:
-            print(f"Loading {input_file}...", file=sys.stderr)
+        print(f"Loading {input_file}...", file=sys.stderr)
 
-            # Parse header for iono/UTC parameters
-            try:
-                hdr = parse_rinex_header(rinex_path)
-                for key, val in parse_rinex4_records(rinex_path).items():
-                    hdr.setdefault(key, val)
-                all_headers.update(hdr)
-            except Exception as e:
-                print(f"  Warning: failed to parse header: {e}", file=sys.stderr)
+        # Parse header for iono/UTC parameters
+        try:
+            hdr = parse_rinex_header(input_file)
+            for key, val in parse_rinex4_records(input_file).items():
+                hdr.setdefault(key, val)
+            all_headers.update(hdr)
+        except Exception as e:
+            print(f"  Warning: failed to parse header: {e}", file=sys.stderr)
 
-            try:
-                nav = load_rinex_nav(rinex_path)
-            except Exception as e:
-                print(f"  Error: {e}", file=sys.stderr)
-                continue
+        try:
+            nav = load_rinex_nav(input_file, systems=systems)
+        except Exception as e:
+            print(f"  Error: {e}", file=sys.stderr)
+            continue
 
-            svs = [str(s) for s in nav.coords['sv'].values]
-            times = nav.coords['time'].values
-            print(f"  Satellites: {len(svs)}, epochs: {len(times)}", file=sys.stderr)
-            if len(times) > 0:
-                print(f"  Time range: {times[0]} to {times[-1]}", file=sys.stderr)
-            if target_time is not None:
-                print(f"  Target time: {target_time}", file=sys.stderr)
+        svs = list(nav.keys())
+        all_times = sorted({ep for recs in nav.values() for ep, _ in recs})
+        print(f"  Satellites: {len(svs)}, epochs: {len(all_times)}", file=sys.stderr)
+        if all_times:
+            print(f"  Time range: {all_times[0].isoformat()} to {all_times[-1].isoformat()}",
+                  file=sys.stderr)
+        if target_time is not None:
+            print(f"  Target time: {target_time.isoformat()}", file=sys.stderr)
 
-            if len(svs) == 0 or len(times) == 0:
-                print("  No satellite data found, skipping.", file=sys.stderr)
-                continue
+        if not svs or not all_times:
+            print("  No satellite data found, skipping.", file=sys.stderr)
+            continue
 
-            if args.all_epochs:
-                for sv_label in sorted(svs):
-                    parsed = parse_sv_label(sv_label, systems=systems, warn=True)
-                    if parsed is None:
+        if args.all_epochs:
+            for sv_label in sorted(svs):
+                parsed = parse_sv_label(sv_label, systems=systems, warn=True)
+                if parsed is None:
+                    continue
+                prefix, sv_id = parsed
+                sentinel = 'X' if prefix == 'R' else 'sqrtA'
+
+                for epoch_time, raw_fields in nav[sv_label]:
+                    if sentinel not in raw_fields or not math.isfinite(raw_fields[sentinel]):
                         continue
-                    prefix, sv_num = parsed
-                    is_glo = False
-                    is_gal = False
-                    if prefix == 'G' and 'GPS' in systems:
-                        msg_id = 0x00
-                        sv_id = sv_num
-                    elif prefix == 'J' and 'QZSS' in systems:
-                        msg_id = 0x05
-                        sv_id = sv_num
-                    elif prefix == 'R' and 'GLO' in systems:
-                        is_glo = True
-                        sv_id = sv_num
-                    elif prefix == 'E' and 'GAL' in systems:
-                        is_gal = True
-                        sv_id = sv_num
-                    else:
-                        continue
-
-                    sv_data = nav.sel(sv=sv_label)
-                    sentinel = 'X' if is_glo else 'sqrtA'
-                    if sentinel not in sv_data.data_vars:
-                        continue
-                    valid_mask = ~np.isnan(sv_data[sentinel].values)
-                    valid_indices = np.where(valid_mask)[0]
-
-                    for idx in valid_indices:
-                        epoch_time = times[idx]
-                        epoch_vals = {}
-                        for var in nav.data_vars:
-                            val = float(sv_data[var].values[idx])
-                            epoch_vals[var] = 0.0 if np.isnan(val) else val
-                        try:
-                            if is_glo:
-                                ubx_msg = build_mga_glo_eph(sv_id, epoch_vals,
-                                                            epoch_time)
-                            elif is_gal:
-                                _, toc_seconds = datetime64_to_gps_week_toc(
-                                    epoch_time)
-                                ubx_msg = convert_gal_epoch(sv_id, epoch_vals,
-                                                            toc_seconds)
-                            else:
-                                _, toc_seconds = datetime64_to_gps_week_toc(
-                                    epoch_time)
-                                ubx_msg = convert_epoch(sv_id, epoch_vals,
-                                                        toc_seconds, msg_id)
-                            all_messages.append((sv_label, ubx_msg, epoch_time,
-                                                epoch_vals))
-                        except (ValueError, struct.error) as e:
-                            if args.verbose:
-                                print(f"  Warning: {sv_label} @ {epoch_time}: {e}",
-                                      file=sys.stderr)
-            else:
-                msgs = convert_rinex(nav, target_time, args.max_age, systems)
-                all_messages.extend(msgs)
+                    epoch_vals = {
+                        var: (0.0 if not math.isfinite(val) else val)
+                        for var, val in raw_fields.items()
+                    }
+                    try:
+                        ubx_msg = _encode_eph_message(prefix, sv_id, epoch_vals, epoch_time)
+                        all_messages.append((sv_label, ubx_msg, epoch_time, epoch_vals))
+                    except (ValueError, OverflowError, struct.error) as e:
+                        if args.verbose:
+                            print(f"  Warning: {sv_label} @ {epoch_time}: {e}",
+                                  file=sys.stderr)
+        else:
+            msgs = convert_rinex(nav, target_time, args.max_age, systems)
+            all_messages.extend(msgs)
 
     if not all_messages:
         print("No ephemeris data converted.", file=sys.stderr)
