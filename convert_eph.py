@@ -648,78 +648,41 @@ def _deduplicate_galileo_svs(nav_gal):
     return nav_gal
 
 
-# Per-constellation valid svId ranges (u-blox MGA satellite identifier). Each upper bound is the
-# constellation's message-format MAXIMUM, so no real satellite is ever dropped -- present or
-# future:
-#   GPS  1-32  (C/A PRN space)
-#   QZSS 1-10  (u-blox QZSS svId range)
-#   GLONASS 1-31  (the broadcast slot number is a 5-bit field = 32 codes 0-31; code 0 is the
-#                  reserved "empty/unknown slot" sentinel, so the addressable satellites are slots
-#                  1-31 -- nominal 1-24, GLONASS-K 25-27, headroom to 31. Code 0 or a value >31 is
-#                  not a valid slot, so it can only be corruption -- reject + log, don't inject.)
-#   GAL  1-36  (Galileo SV space)
-# A value outside these cannot be a valid satellite, so it is rejected AND logged (see
-# parse_sv_label) -- a coverage change can never silently hide behind the range guard.
+# Per-constellation valid u-blox MGA svId ranges (GLONASS slot is a 5-bit field: 1-31).
 _SV_RANGES = {'G': (1, 32), 'J': (1, 10), 'R': (1, 31), 'E': (1, 36)}
-_SV_LABEL_RE = re.compile(r'^([GJRE])(\d{2})(?:_\d+)?$')
-_warned_oor_labels = set()  # dedupe out-of-range warnings within a single conversion run
+_SV_SYSTEMS = {'G': 'GPS', 'J': 'QZSS', 'R': 'GLO', 'E': 'GAL'}
+_SV_LABEL_RE = re.compile(r'([GJRE])([0-9]{2})')
 
 
-def parse_sv_label(sv_label):
-    """Parse a satellite coordinate label into (prefix, sv_num), tolerating georinex's '_N'
-    duplicate-record suffix (e.g. 'R03_1' for a second nav record of R03; see georinex
-    issue #48). Returns None for a malformed label or a sv number outside the constellation's
-    valid range.
+def parse_sv_label(sv_label, *, systems=None, warn=False):
+    """Parse a plain SV label (e.g. 'R03') into (prefix, sv_num), or None if invalid.
 
-    Why this exists: the naive ``int(sv_label[1:])`` SILENTLY mis-parses 'R03_1' because Python
-    treats '_' as a digit-group separator, so ``int('03_1') == 31`` -- yielding a bogus svId
-    (slot*10+1) instead of raising. Stripping the suffix and range-checking prevents that.
+    Rejects georinex '_N' duplicate suffixes (which int() would otherwise mis-parse
+    because Python treats '_' as a numeric separator) and out-of-range svIds.
     """
-    m = _SV_LABEL_RE.match(str(sv_label))
+    m = _SV_LABEL_RE.fullmatch(str(sv_label))
     if m is None:
         return None
     prefix, sv_num = m.group(1), int(m.group(2))
+    if systems is not None and _SV_SYSTEMS[prefix] not in systems:
+        return None
     lo, hi = _SV_RANGES[prefix]
     if not lo <= sv_num <= hi:
-        # A well-formed G/J/R/E label whose number exceeds what the constellation's message format
-        # can represent -- so it's corruption, not a real satellite. Drop it, but make the drop
-        # VISIBLE (deduped, once per label per run) so a genuine constellation expansion surfaces
-        # as "widen _SV_RANGES" in the log instead of silently losing aiding for that satellite.
-        key = (prefix, sv_num)
-        if key not in _warned_oor_labels:
-            _warned_oor_labels.add(key)
-            print(f"Warning: skipping {prefix}{sv_num:02d} -- svId outside valid range "
-                  f"{lo}-{hi} for this constellation (corruption, or widen _SV_RANGES if "
-                  f"the system has grown)", file=sys.stderr)
+        if warn:
+            print(f"Warning: skipping {prefix}{sv_num:02d} (svId outside {lo}-{hi})",
+                  file=sys.stderr)
         return None
     return prefix, sv_num
 
 
 def _deduplicate_suffixed_svs(nav):
-    """Drop georinex '_N' duplicate-record labels (e.g. 'R03_1', 'G05_1') before the build loop
-    can mis-parse them into bogus or duplicate svIds. For each base SV, keep exactly ONE
-    representative: if the base label exists, drop all of its suffixed duplicates; otherwise
-    promote a single suffixed label to the base and drop the rest -- so multiple suffixes for the
-    same SV (e.g. 'R03_1' and 'R03_2' with no plain 'R03') can never collide on rename. Used for
-    GPS/QZSS/GLONASS; Galileo keeps its own I/NAV-aware dedup (_deduplicate_galileo_svs).
-    """
+    """Drop georinex '_N' duplicate-record labels (e.g. 'R03_1', 'G05_1')."""
+    if 'sv' not in nav.coords:
+        return nav
     svs = [str(s) for s in nav.coords['sv'].values]
-    have_base = {s for s in svs if '_' not in s}
-    drop, rename, promoted = [], {}, set()
-    for sv in svs:
-        if '_' not in sv:
-            continue
-        base = sv.split('_')[0]
-        if base in have_base or base in promoted:
-            drop.append(sv)          # a representative for this base already exists -> drop dup
-        else:
-            rename[sv] = base        # promote exactly one suffixed label to the base
-            promoted.add(base)
-    if drop:
-        nav = nav.sel(sv=[sv for sv in svs if sv not in drop])
-    if rename:
-        cur = [str(s) for s in nav.coords['sv'].values]
-        nav = nav.assign_coords(sv=[rename.get(s, s) for s in cur])
+    keep = [sv for sv in svs if '_' not in sv]
+    if len(keep) != len(svs):
+        nav = nav.sel(sv=keep)
     return nav
 
 
@@ -747,7 +710,7 @@ def load_rinex_nav(filepath):
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore')
-                nav_gj = gr.load(filepath, use='GJ')
+                nav_gj = _deduplicate_suffixed_svs(gr.load(filepath, use='GJ'))
             if len(nav_gj.coords.get('sv', [])) == 0:
                 nav_gj = None
         except Exception:
@@ -760,7 +723,7 @@ def load_rinex_nav(filepath):
                 try:
                     with warnings.catch_warnings():
                         warnings.simplefilter('ignore')
-                        nav_sys = gr.load(filepath, use=sys_char)
+                        nav_sys = _deduplicate_suffixed_svs(gr.load(filepath, use=sys_char))
                     if len(nav_sys.coords.get('sv', [])) == 0:
                         nav_sys = None
                 except Exception:
@@ -768,16 +731,16 @@ def load_rinex_nav(filepath):
                 if nav_sys is None:
                     nav_sys = parse_rinex3_nav(filepath, systems=sys_char)
                 if nav_sys is not None:
-                    parts.append(_deduplicate_suffixed_svs(nav_sys))
+                    parts.append(nav_sys)
         else:
-            parts.append(_deduplicate_suffixed_svs(nav_gj))
+            parts.append(nav_gj)
 
         # GLONASS: try georinex first, fall back to manual parser
         nav_glo = None
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore')
-                nav_glo = gr.load(filepath, use='R')
+                nav_glo = _deduplicate_suffixed_svs(gr.load(filepath, use='R'))
             if len(nav_glo.coords.get('sv', [])) == 0:
                 nav_glo = None
         except Exception:
@@ -785,7 +748,6 @@ def load_rinex_nav(filepath):
         if nav_glo is None:
             nav_glo = parse_rinex3_nav(filepath, systems='R')
         if nav_glo is not None:
-            nav_glo = _deduplicate_suffixed_svs(nav_glo)
             parts.append(nav_glo)
 
         # Galileo: try georinex first, fall back to manual parser
@@ -825,7 +787,7 @@ def load_rinex_nav(filepath):
     else:
         # RINEX 2: try georinex first
         try:
-            nav = gr.load(filepath)
+            nav = _deduplicate_suffixed_svs(gr.load(filepath))
             svs = nav.coords.get('sv', [])
             times = nav.coords.get('time', [])
             if len(svs) > 0 and len(times) > 0:
@@ -1551,7 +1513,7 @@ def build_mga_glo_eph(sv_id, epoch_vals, epoch_time):
     """Build MGA-GLO-EPH message (class=0x13, id=0x06, 48-byte payload).
 
     Args:
-        sv_id: GLONASS slot number (1-24)
+        sv_id: GLONASS slot number (1-31)
         epoch_vals: dict of GLONASS ephemeris values (georinex convention)
         epoch_time: numpy datetime64 of the epoch (UTC)
     Returns:
@@ -1860,9 +1822,9 @@ def convert_rinex(nav, target_time=None, max_age_hours=4.0, systems=None):
     messages = []
 
     for sv_label in sorted(svs):
-        parsed = parse_sv_label(sv_label)
+        parsed = parse_sv_label(sv_label, systems=systems, warn=True)
         if parsed is None:
-            continue  # malformed, out-of-range, or georinex '_N' duplicate (e.g. 'R03_1')
+            continue
         prefix, sv_num = parsed
 
         # Determine GNSS system and conversion path
@@ -1876,7 +1838,7 @@ def convert_rinex(nav, target_time=None, max_age_hours=4.0, systems=None):
             sv_id = sv_num  # 1-10
         elif prefix == 'R' and 'GLO' in systems:
             gnss = 'GLO'
-            sv_id = sv_num  # 1-24
+            sv_id = sv_num  # 1-31
         elif prefix == 'E' and 'GAL' in systems:
             gnss = 'GAL'
             sv_id = sv_num  # 1-36
@@ -2007,9 +1969,9 @@ Examples:
 
             if args.all_epochs:
                 for sv_label in sorted(svs):
-                    parsed = parse_sv_label(sv_label)
+                    parsed = parse_sv_label(sv_label, systems=systems, warn=True)
                     if parsed is None:
-                        continue  # malformed/out-of-range/'_N' duplicate label
+                        continue
                     prefix, sv_num = parsed
                     is_glo = False
                     is_gal = False
