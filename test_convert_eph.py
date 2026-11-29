@@ -2257,3 +2257,132 @@ class TestGalileoIntegration:
         assert 0x00 in msg_ids  # GPS
         assert 0x02 in msg_ids  # Galileo
         assert 0x06 in msg_ids  # GLONASS
+
+
+# ============================================================
+# SV label parsing and duplicate-suffix removal
+# ============================================================
+
+class TestSvLabelParsing:
+    def test_plain_labels(self):
+        assert convert_eph.parse_sv_label("R03") == ("R", 3)
+        assert convert_eph.parse_sv_label("G32") == ("G", 32)
+        assert convert_eph.parse_sv_label("E36") == ("E", 36)
+        assert convert_eph.parse_sv_label("J01") == ("J", 1)
+
+    def test_georinex_suffix_rejected(self):
+        # Reject '_N' suffixes so int() cannot parse e.g. '03_1' as 31.
+        assert convert_eph.parse_sv_label("R03_1") is None
+        assert convert_eph.parse_sv_label("R20_1") is None
+        assert convert_eph.parse_sv_label("R11_2") is None
+
+    def test_out_of_range_rejected(self, capsys):
+        for label in ("R00", "R32", "G00", "G33", "J00", "J11", "E00", "E37"):
+            assert convert_eph.parse_sv_label(label) is None
+        assert capsys.readouterr().err == ""
+
+    def test_out_of_range_warning_opt_in_and_system_filter(self, capsys):
+        assert convert_eph.parse_sv_label("R32", warn=True) is None
+        assert convert_eph.parse_sv_label("R32", warn=True) is None
+        err_lines = capsys.readouterr().err.strip().splitlines()
+        assert len(err_lines) == 2
+        assert "R32" in err_lines[0]
+
+        assert convert_eph.parse_sv_label("R32", systems={'GPS'}, warn=True) is None
+        assert capsys.readouterr().err == ""
+
+    def test_glonass_full_slot_range_kept(self):
+        for s in (24, 25, 26, 27, 28, 31):
+            assert convert_eph.parse_sv_label(f"R{s:02d}") == ("R", s)
+
+    def test_malformed_rejected(self):
+        for label in ("X01", "R3", "", "R03\n", "R\u0967\u0968"):
+            assert convert_eph.parse_sv_label(label) is None
+
+
+class TestDeduplicateSuffixedSvs:
+    @staticmethod
+    def _mk_nav(sv_labels, var='sqrtA'):
+        n = len(sv_labels)
+        return xr.Dataset(
+            {var: (('sv', 'time'), np.ones((n, 1)))},
+            coords={'sv': list(sv_labels),
+                    'time': [np.datetime64('2026-06-30T00:00')]},
+        )
+
+    def test_drops_suffixed_labels(self):
+        nav = self._mk_nav(['R03', 'R03_1', 'R03_2', 'R05'])
+        out = convert_eph._deduplicate_suffixed_svs(nav)
+        assert sorted(str(s) for s in out.coords['sv'].values) == ['R03', 'R05']
+
+    def test_drops_all_when_only_suffixed(self):
+        nav = self._mk_nav(['R03_1', 'R03_2'])
+        out = convert_eph._deduplicate_suffixed_svs(nav)
+        assert not list(out.coords['sv'].values)
+
+    def test_noop_when_sv_coord_missing(self):
+        nav = xr.Dataset()
+        out = convert_eph._deduplicate_suffixed_svs(nav)
+        assert not list(out.coords)
+
+    def test_works_for_gps(self):
+        nav = self._mk_nav(['G01', 'G01_1', 'G02'])
+        out = convert_eph._deduplicate_suffixed_svs(nav)
+        assert sorted(str(s) for s in out.coords['sv'].values) == ['G01', 'G02']
+
+    def test_noop_when_no_suffixes(self):
+        nav = self._mk_nav(['R01', 'R02'])
+        out = convert_eph._deduplicate_suffixed_svs(nav)
+        assert sorted(str(s) for s in out.coords['sv'].values) == ['R01', 'R02']
+
+    def test_convert_rinex_skips_suffixed_sv_label(self):
+        nav = self._mk_nav(['R03', 'R03_1'], var='X')
+        results = convert_eph.convert_rinex(nav, systems={'GLO'})
+        assert [sv for sv, _, _, _ in results] == ['R03']
+
+    def test_convert_rinex_no_warning_for_excluded_system(self, capsys):
+        nav = self._mk_nav(['R03', 'G33'], var='X')
+        results = convert_eph.convert_rinex(nav, systems={'GLO'})
+        assert [sv for sv, _, _, _ in results] == ['R03']
+        assert capsys.readouterr().err == ""
+
+    def test_load_rinex_nav_deduplicates_georinex_glonass_duplicate(self, tmp_path):
+        rnx = tmp_path / "dup_glo.rnx"
+        glo_rec = (
+            "R03 2026 02 09 22 45 00 1.385603100061e-04 9.094947017729e-13 1.674000000000e+05\n"
+            "     6.541962890625e+02-2.083154678345e+00 9.313225746155e-10 0.000000000000e+00\n"
+            "     1.337296484375e+04 2.114809989929e+00-0.000000000000e+00 5.000000000000e+00\n"
+            "     2.175261962891e+04-1.246011734009e+00-1.862645149231e-09 0.000000000000e+00\n"
+        )
+        rnx.write_text(
+            "     3.04           N: GNSS NAV DATA    M: Mixed            RINEX VERSION / TYPE\n"
+            "                                                            END OF HEADER\n"
+            + glo_rec + glo_rec
+        )
+        ds = convert_eph.load_rinex_nav(str(rnx))
+        assert [str(s) for s in ds.coords['sv'].values] == ['R03']
+        results = convert_eph.convert_rinex(ds, systems={'GLO'})
+        assert len(results) == 1
+        cls_id, msg_id, payload = parse_ubx_frame(results[0][1])
+        assert (cls_id, msg_id) == (0x13, 0x06)
+        assert payload[2] == 3
+
+    def test_main_all_epochs_skips_suffixed_and_oor(self, tmp_path, monkeypatch, capsys):
+        dummy = tmp_path / "dummy.rnx"
+        dummy.write_text("")
+        out_ubx = tmp_path / "out.ubx"
+        nav = self._mk_nav(['R03', 'R03_1', 'R32'], var='X')
+        monkeypatch.setattr(convert_eph, 'parse_rinex_header', lambda _p: {})
+        monkeypatch.setattr(convert_eph, 'parse_rinex4_records', lambda _p: {})
+        monkeypatch.setattr(convert_eph, 'load_rinex_nav', lambda _p: nav)
+        monkeypatch.setattr(
+            sys, 'argv',
+            ['convert_eph.py', str(dummy), '-o', str(out_ubx), '--all-epochs', '--systems', 'GLO'],
+        )
+        convert_eph.main()
+        raw = out_ubx.read_bytes()
+        cls_id, msg_id, payload = parse_ubx_frame(raw)
+        assert len(raw) == 8 + len(payload)
+        assert (cls_id, msg_id) == (0x13, 0x06)
+        assert payload[2] == 3
+        assert "Warning: skipping R32" in capsys.readouterr().err
