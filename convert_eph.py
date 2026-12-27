@@ -2,7 +2,7 @@
 """
 convert_eph.py -- Convert RINEX navigation files to u-blox MGA assistance messages.
 
-Reads RINEX 2/3/4 GPS, QZSS, GLONASS, and Galileo navigation files and produces UBX
+Reads RINEX 2/3/4 GPS, QZSS, GLONASS, Galileo, and BeiDou navigation files and produces UBX
 binary files containing MGA ephemeris (EPH), health, ionosphere, UTC, and time offset
 messages for assisted GNSS startup.
 
@@ -166,6 +166,8 @@ class _BestEpochSelector:
         prefix = sv_label[0]
         if prefix == 'R':
             return _parse_rinex3_glo_record(block)
+        if prefix == 'C':
+            return _parse_rinex3_nav_record(block, 'C', RINEX3_BDS_FIELDS)
         fields = RINEX3_GAL_FIELDS if prefix == 'E' else RINEX3_NAV_FIELDS
         return _parse_rinex3_nav_record(block, 'GJRE', fields)
 
@@ -341,6 +343,16 @@ RINEX3_GAL_FIELDS = [
     'TransTime', 'spare1',
 ]
 
+RINEX3_BDS_FIELDS = [
+    'AODE', 'Crs', 'DeltaN', 'M0',
+    'Cuc', 'Eccentricity', 'Cus', 'sqrtA',
+    'Toe', 'Cic', 'Omega0', 'Cis',
+    'Io', 'Crc', 'omega', 'OmegaDot',
+    'IDOT', 'spare0', 'BDTWeek', 'spare1',
+    'SVacc', 'SatH1', 'TGD1', 'TGD2',
+    'TransTime', 'AODC', 'spare2', 'spare3',
+]
+
 
 def _extract_rinex3_meta(header_line, allowed_systems=None):
     """Extract (sv_label, epoch_dt) from a RINEX 3/4 record header line."""
@@ -364,7 +376,7 @@ def _extract_rinex3_meta(header_line, allowed_systems=None):
 
 
 def _parse_rinex3_nav_record(lines, allowed_systems='GJ', field_names=None):
-    """Parse one RINEX 3/4 GPS/QZSS/Galileo navigation record (8 lines).
+    """Parse one RINEX 3/4 GPS/QZSS/Galileo/BeiDou navigation record (8 lines).
 
     Returns: (sv_label, epoch_dt, field_dict) or None on error/skip.
     """
@@ -452,6 +464,7 @@ _RINEX4_EPH_TYPES = {
     'J': ('', 'LNAV'),
     'R': ('', 'FDMA'),
     'E': ('', 'INAV', 'FNAV'),
+    'C': ('D1', 'D2'),
 }
 
 
@@ -496,6 +509,8 @@ def _handle_rinex3_block(sys_char, block, prefixes, by_sv, selector):
         res = _parse_rinex3_glo_record(block)
     elif sys_char == 'E':
         res = _parse_rinex3_nav_record(block, prefixes, RINEX3_GAL_FIELDS)
+    elif sys_char == 'C':
+        res = _parse_rinex3_nav_record(block, prefixes, RINEX3_BDS_FIELDS)
     else:
         res = _parse_rinex3_nav_record(block, prefixes)
     if res:
@@ -534,11 +549,11 @@ def _parse_rinex4_blocks(f, prefixes, by_sv, selector):
     _flush()
 
 
-def parse_rinex3_nav(filepath, systems='GJRE', *, best_only=False,
+def parse_rinex3_nav(filepath, systems='GJREC', *, best_only=False,
                      target_time=None, max_age_hours=4.0):
     """Parse RINEX 3 or 4 navigation file, extracting only specified systems.
 
-    Supports GPS (G), QZSS (J), GLONASS (R), and Galileo (E) broadcast records.
+    Supports GPS (G), QZSS (J), GLONASS (R), Galileo (E), and BeiDou (C) D1/D2.
 
     Returns dict mapping SV label to sorted list of (epoch_dt, fields), or None.
     """
@@ -588,16 +603,16 @@ def _is_inav(datasrc):
 
 
 # Per-constellation valid u-blox MGA svId ranges (GLONASS slot is a 5-bit field: 1-31).
-_SV_RANGES = {'G': (1, 32), 'J': (1, 10), 'R': (1, 31), 'E': (1, 36)}
-_SV_SYSTEMS = {'G': 'GPS', 'J': 'QZSS', 'R': 'GLO', 'E': 'GAL'}
+_SV_RANGES = {'G': (1, 32), 'J': (1, 10), 'R': (1, 31), 'E': (1, 36), 'C': (1, 63)}
+_SV_SYSTEMS = {'G': 'GPS', 'J': 'QZSS', 'R': 'GLO', 'E': 'GAL', 'C': 'BDS'}
 _SYSTEM_TO_PREFIX = {v: k for k, v in _SV_SYSTEMS.items()}
-_SV_LABEL_RE = re.compile(r'([GJRE])([0-9]{2})')
+_SV_LABEL_RE = re.compile(r'([GJREC])([0-9]{2})')
 
 
 def _systems_to_prefixes(systems):
     """Convert None, system-name set (e.g. {'GPS', 'GAL'}), or prefix string to prefix chars."""
     if systems is None:
-        return 'GJRE'
+        return 'GJREC'
     if isinstance(systems, str):
         return systems
     return ''.join(_SYSTEM_TO_PREFIX.get(s, s if s in _SV_SYSTEMS else '') for s in systems)
@@ -627,7 +642,7 @@ def load_rinex_nav(filepath, systems=None, *, best_only=False,
                    target_time=None, max_age_hours=4.0):
     """Load RINEX 2/3/4 navigation file into per-SV epoch records.
 
-    Returns dict mapping SV label ('G##', 'J##', 'R##', 'E##') to sorted
+    Returns dict mapping SV label ('G##', 'J##', 'R##', 'E##', 'C##') to sorted
     list of (epoch_dt, fields_dict) tuples (or {} when valid RINEX matches nothing).
     """
     prefixes = _systems_to_prefixes(systems)
@@ -654,6 +669,9 @@ def load_rinex_nav(filepath, systems=None, *, best_only=False,
 # GPS epoch: January 6, 1980 00:00:00 UTC
 GPS_EPOCH = datetime.datetime(1980, 1, 6, 0, 0, 0)
 SECONDS_PER_WEEK = 604800
+BDT_GPST_OFFSET_SECONDS = 14
+BDT_EPOCH = datetime.datetime(2006, 1, 1)
+BDT_GPST_OFFSET_WEEKS = (BDT_EPOCH - GPS_EPOCH).days // 7
 
 
 def datetime_to_gps_seconds(dt):
@@ -1103,6 +1121,136 @@ def convert_gal_epoch(sv_id, epoch_data, toc_seconds):
     return create_ubx_message(0x13, 0x02, payload)
 
 
+# ---- Build MGA-BDS-EPH payload ----
+
+def rinex_epoch_to_mga_bds_eph(sv_id, epoch_data, toc_seconds):
+    """Convert one RINEX BeiDou ephemeris epoch to MGA-BDS-EPH raw integers.
+
+    RINEX supplies the clock epoch in BDT. Pass its Sunday-based seconds
+    of week directly, without converting the timestamp to GPS time.
+    """
+    sat_h1 = int(epoch_data['SatH1'])
+    iodc = int(epoch_data['AODC']) & 0xFF
+    iode = int(epoch_data['AODE']) & 0xFF
+    urai_index = ura_meters_to_index(epoch_data['SVacc'])
+
+    # Time fields: LSB = 8s (wider/finer than GPS's 16s)
+    toc_raw = scale_unsigned(toc_seconds, 8, 32)
+    toe_raw = scale_unsigned(epoch_data['Toe'], 8, 32)
+
+    # Clock parameters (BDS-specific scales, wider than GPS)
+    a0_raw = scale_signed(epoch_data['SVclockBias'], 2**-33, 32)
+    a1_raw = scale_signed(epoch_data['SVclockDrift'], 2**-50, 32)
+    a2_raw = scale_signed(epoch_data['SVclockDriftRate'], 2**-66, 16)
+
+    # Only TGD1 is carried in MGA-BDS-EPH, in units of 0.1 ns.
+    tgd1_raw = scale_signed(epoch_data['TGD1'], 1e-10, 16)
+
+    # Orbital: non-angular. Cuc/Cus/Cic/Cis/Crc/Crs use BDS-specific
+    # scale/width, distinct from GPS.
+    crs_raw = scale_signed(epoch_data['Crs'], 2**-6, 32)
+    crc_raw = scale_signed(epoch_data['Crc'], 2**-6, 32)
+    cuc_raw = scale_signed(epoch_data['Cuc'], 2**-31, 32)
+    cus_raw = scale_signed(epoch_data['Cus'], 2**-31, 32)
+    cic_raw = scale_signed(epoch_data['Cic'], 2**-31, 32)
+    cis_raw = scale_signed(epoch_data['Cis'], 2**-31, 32)
+    e_raw = scale_unsigned(epoch_data['Eccentricity'], 2**-33, 32)
+    sqrtA_raw = scale_unsigned(epoch_data['sqrtA'], 2**-19, 32)
+
+    # Orbital: angular -- same semi-circle scale factors as GPS/Galileo
+    # (these match GPS's IS-GPS-200-style constants and widths exactly).
+    deltaN_raw = scale_angular_signed(epoch_data['DeltaN'], 2**-43, 16)
+    m0_raw = scale_angular_signed(epoch_data['M0'], 2**-31, 32)
+    omega0_raw = scale_angular_signed(epoch_data['Omega0'], 2**-31, 32)
+    i0_raw = scale_angular_signed(epoch_data['Io'], 2**-31, 32)
+    omega_raw = scale_angular_signed(epoch_data['omega'], 2**-31, 32)
+    omegaDot_raw = scale_angular_signed(epoch_data['OmegaDot'], 2**-43, 32)
+    idot_raw = scale_angular_signed(epoch_data['IDOT'], 2**-43, 16)
+
+    return {
+        'sv_id': sv_id,
+        'sat_h1': sat_h1,
+        'iodc': iodc,
+        'iode': iode,
+        'urai_index': urai_index,
+        'a2': a2_raw,
+        'a1': a1_raw,
+        'a0': a0_raw,
+        'toc': toc_raw,
+        'tgd1': tgd1_raw,
+        'toe': toe_raw,
+        'sqrtA': sqrtA_raw,
+        'e': e_raw,
+        'omega': omega_raw,
+        'deltaN': deltaN_raw,
+        'idot': idot_raw,
+        'm0': m0_raw,
+        'omega0': omega0_raw,
+        'omegaDot': omegaDot_raw,
+        'i0': i0_raw,
+        'cuc': cuc_raw,
+        'cus': cus_raw,
+        'crc': crc_raw,
+        'crs': crs_raw,
+        'cic': cic_raw,
+        'cis': cis_raw,
+    }
+
+
+def build_mga_bds_eph_payload(raw):
+    """Build the 88-byte MGA-BDS-EPH payload from raw integers."""
+    payload = struct.pack('<BBBBBBhiiIhBBIIIihhiiiiiiiiiiI',
+        0x01,                       # type (U1)
+        0x00,                       # version (U1)
+        raw['sv_id'],                # svId (U1)
+        0x00,                       # reserved0 (U1)
+        raw['sat_h1'] & 0xFF,        # SatH1 (U1)
+        raw['iodc'],                 # IODC (U1)
+        raw['a2'],                   # a2 (I2)
+        raw['a1'],                   # a1 (I4)
+        raw['a0'],                   # a0 (I4)
+        raw['toc'],                  # toc (U4)
+        raw['tgd1'],                 # TGD1 (I2)
+        raw['urai_index'] & 0xFF,    # URAI (U1)
+        raw['iode'],                  # IODE (U1)
+        raw['toe'],                  # toe (U4)
+        raw['sqrtA'],                # sqrtA (U4)
+        raw['e'],                    # e (U4)
+        raw['omega'],                # omega (I4)
+        raw['deltaN'],               # Deltan (I2)
+        raw['idot'],                 # IDOT (I2)
+        raw['m0'],                   # M0 (I4)
+        raw['omega0'],               # Omega0 (I4)
+        raw['omegaDot'],             # OmegaDot (I4)
+        raw['i0'],                   # i0 (I4)
+        raw['cuc'],                  # Cuc (I4)
+        raw['cus'],                  # Cus (I4)
+        raw['crc'],                  # Crc (I4)
+        raw['crs'],                  # Crs (I4)
+        raw['cic'],                  # Cic (I4)
+        raw['cis'],                  # Cis (I4)
+        0,                          # reserved1 (U4)
+    )
+
+    assert len(payload) == 88, f"Payload must be 88 bytes, got {len(payload)}"
+    return payload
+
+
+def convert_bds_epoch(sv_id, epoch_data, toc_seconds):
+    """Full conversion: RINEX BeiDou epoch -> complete UBX message bytes.
+
+    Args:
+        sv_id: BeiDou PRN number (1-63)
+        epoch_data: RINEX BeiDou field values
+        toc_seconds: Toc in seconds of week
+    Returns:
+        bytes: complete UBX message (class=0x13, id=0x03)
+    """
+    raw = rinex_epoch_to_mga_bds_eph(sv_id, epoch_data, toc_seconds)
+    payload = build_mga_bds_eph_payload(raw)
+    return create_ubx_message(0x13, 0x03, payload)
+
+
 # ---- Build MGA-*-HEALTH messages ----
 
 def build_mga_gps_health(health_map):
@@ -1189,12 +1337,21 @@ def parse_rinex_header(path):
                     params['GPUT'] = {'a0': _hdr_float(line[3:22]), 'a1': _hdr_float(line[22:41]),
                                       'tot': int(line[41:50].strip()), 'wnt': int(line[50:59].strip())}
                 elif label == 'LEAP SECONDS':
-                    params['LEAP'] = int(line[:6])
                     fut = [line[6 + k*6 : 12 + k*6].strip() for k in range(3)]
                     sysid = line[24:27].strip()
-                    if all(fut) and sysid in ('', 'GPS'):
-                        params['LEAP_FUTURE'] = {'dtlsf': int(fut[0]), 'wnlsf': int(fut[1]),
-                                                 'dn': int(fut[2])}
+                    # Normalize BeiDou-only RINEX 3 headers to the GPS convention.
+                    is_bdt = sysid in ('BDT', 'BDS')
+                    offset = BDT_GPST_OFFSET_SECONDS if is_bdt else 0
+                    params['LEAP'] = int(line[:6]) + offset
+                    if all(fut) and (is_bdt or sysid in ('', 'GPS')):
+                        dtlsf, wnlsf, dn = map(int, fut)
+                        if is_bdt:
+                            if not 0 <= dn <= 6:
+                                continue
+                            wnlsf += BDT_GPST_OFFSET_WEEKS
+                            dn += 1
+                        params['LEAP_FUTURE'] = {'dtlsf': dtlsf + offset, 'wnlsf': wnlsf,
+                                                 'dn': dn}
             except ValueError as e:
                 print(f"  Warning: skipping header line {label!r}: {e}", file=sys.stderr)
     return params
@@ -1261,6 +1418,8 @@ def parse_rinex4_records(path):
                     a0 = _rec_float(body[1][23:42])
                     a1 = _rec_float(body[1][42:61])
                     wnt, tot = _gps_week_tow(epoch)
+                    if code == 'BDUT':
+                        wnt -= BDT_GPST_OFFSET_WEEKS
                     if code not in newest or epoch > newest[code]:
                         newest[code] = epoch
                         params[code] = {'a0': a0, 'a1': a1, 'tot': tot, 'wnt': wnt}
@@ -1365,6 +1524,24 @@ def build_mga_gps_utc(gput, leap_seconds, leap_future=None):
     )
     assert len(payload) == 20, f"Expected 20, got {len(payload)}"
     return create_ubx_message(0x13, 0x00, payload)
+
+
+def build_mga_bds_utc(bdut, leap_seconds, leap_future=None):
+    """Encode a BDUT reference week and GPS-based RINEX leap data as MGA-BDS-UTC."""
+    dtls = leap_seconds - BDT_GPST_OFFSET_SECONDS
+    wnlsf, dn, dtlsf = 0, 0, dtls
+    if leap_future and 1 <= leap_future['dn'] <= 7:
+        # RINEX 3.05 table A5: BDT counts weeks from 2006 and days from zero.
+        wnlsf = (leap_future['wnlsf'] - BDT_GPST_OFFSET_WEEKS) & 0xFF
+        dn = leap_future['dn'] - 1
+        dtlsf = leap_future['dtlsf'] - BDT_GPST_OFFSET_SECONDS
+
+    # BDUT already uses BDT weeks. The byte before wnRec is reserved.
+    payload = struct.pack('<BB2xiibxBBBb2x', 0x05, 0x00,
+                          scale_signed(bdut['a0'], 2**-30, 32),
+                          scale_signed(bdut['a1'], 2**-50, 32),
+                          dtls, bdut['wnt'] & 0xFF, wnlsf, dn, dtlsf)
+    return create_ubx_message(0x13, 0x03, payload)
 
 
 # ---- Build MGA-GLO-EPH / MGA-GLO-TIMEOFFSET ----
@@ -1653,6 +1830,9 @@ def _encode_eph_message(prefix, sv_id, epoch_vals, epoch_time):
     if prefix == 'E':
         _, toc_seconds = datetime_to_gps_week_toc(epoch_time)
         return convert_gal_epoch(sv_id, epoch_vals, toc_seconds)
+    if prefix == 'C':
+        _, toc_seconds = datetime_to_gps_week_toc(epoch_time)
+        return convert_bds_epoch(sv_id, epoch_vals, toc_seconds)
     msg_id = 0x05 if prefix == 'J' else 0x00
     _, toc_seconds = datetime_to_gps_week_toc(epoch_time)
     return convert_epoch(sv_id, epoch_vals, toc_seconds, msg_id)
@@ -1665,14 +1845,14 @@ def convert_rinex(nav, target_time=None, max_age_hours=4.0, systems=None):
         nav: dict mapping SV label to sorted list of (epoch_dt, fields_dict)
         target_time: target time for epoch selection (datetime.datetime)
         max_age_hours: maximum ephemeris age
-        systems: set of systems to include, e.g. {'GPS', 'QZSS', 'GLO', 'GAL'}
+        systems: set of systems to include, e.g. {'GPS', 'QZSS', 'GLO', 'GAL', 'BDS'}
                  (default: all)
 
     Returns:
         list of (sv_label, ubx_bytes, epoch_time, epoch_vals) tuples
     """
     if systems is None:
-        systems = {'GPS', 'QZSS', 'GLO', 'GAL'}
+        systems = {'GPS', 'QZSS', 'GLO', 'GAL', 'BDS'}
 
     messages = []
     for sv_label in sorted(nav):
@@ -1729,8 +1909,8 @@ Examples:
              'Default: latest available epoch.')
     parser.add_argument('--max-age', type=float, default=4.0, metavar='HOURS',
         help='Maximum ephemeris age in hours (default: 4.0, GLONASS capped at 1.0)')
-    parser.add_argument('--systems', default='GPS,QZSS,GLO,GAL',
-        help='Comma-separated GNSS systems to include (default: GPS,QZSS,GLO,GAL)')
+    parser.add_argument('--systems', default='GPS,QZSS,GLO,GAL,BDS',
+        help='Comma-separated GNSS systems to include (default: GPS,QZSS,GLO,GAL,BDS)')
     parser.add_argument('--all-epochs', action='store_true',
         help='Output all epochs, not just the best per satellite')
     parser.add_argument('--verbose', '-v', action='store_true',
@@ -1919,6 +2099,17 @@ Examples:
                       f"wnt={gaut['wnt']} leap={all_headers['LEAP']}",
                       file=sys.stderr)
 
+    # Build BeiDou UTC only when BeiDou ephemerides were selected.
+    if 'BDUT' in all_headers and 'LEAP' in all_headers and any(
+            m[0][0] == 'C' for m in all_messages):
+        bdut = all_headers['BDUT']
+        extra_messages.append(('BDS-UTC', build_mga_bds_utc(
+            bdut, all_headers['LEAP'], all_headers.get('LEAP_FUTURE'))))
+        if args.verbose:
+            print(f"  BDS UTC: a0={bdut['a0']:.4e} wnt={bdut['wnt']} "
+                  f"BDT-UTC={all_headers['LEAP'] - BDT_GPST_OFFSET_SECONDS}",
+                  file=sys.stderr)
+
     # Write output: EPH messages first, then supplementary (HEALTH, IONO, UTC)
     with open(args.output, 'wb') as f:
         for sv_label, ubx_msg, epoch_time, epoch_vals in all_messages:
@@ -1942,6 +2133,7 @@ Examples:
         gps_msgs = [(s, m, t, v) for s, m, t, v in all_messages if s[0] in 'GJ']
         glo_msgs = [(s, m, t, v) for s, m, t, v in all_messages if s[0] == 'R']
         gal_msgs = [(s, m, t, v) for s, m, t, v in all_messages if s[0] == 'E']
+        bds_msgs = [(s, m, t, v) for s, m, t, v in all_messages if s[0] == 'C']
 
         if gps_msgs:
             print(f"\n{'SV':>4s} {'Epoch':>24s} {'IODC':>5s} {'Toe':>7s} "
@@ -1962,6 +2154,18 @@ Examples:
             for sv_label, ubx_msg, epoch_time, epoch_vals in gal_msgs:
                 print(f"{sv_label:>4s} {str(epoch_time):>24s} "
                       f"{int(epoch_vals.get('IODnav', 0)):6d} "
+                      f"{epoch_vals.get('Toe', 0):7.0f} "
+                      f"{epoch_vals.get('sqrtA', 0):11.4f} "
+                      f"{epoch_vals.get('Eccentricity', 0):12.10f}",
+                      file=sys.stderr)
+
+        if bds_msgs:
+            print(f"\n{'SV':>4s} {'Epoch':>24s} {'AODE':>5s} {'Toe':>7s} "
+                  f"{'sqrtA':>11s} {'e':>12s}", file=sys.stderr)
+            print("-" * 70, file=sys.stderr)
+            for sv_label, ubx_msg, epoch_time, epoch_vals in bds_msgs:
+                print(f"{sv_label:>4s} {str(epoch_time):>24s} "
+                      f"{int(epoch_vals.get('AODE', 0)):5d} "
                       f"{epoch_vals.get('Toe', 0):7.0f} "
                       f"{epoch_vals.get('sqrtA', 0):11.4f} "
                       f"{epoch_vals.get('Eccentricity', 0):12.10f}",

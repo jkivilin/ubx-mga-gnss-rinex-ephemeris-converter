@@ -303,3 +303,27 @@ def test_leap_seconds_partial_future_fields(tmp_path):
     assert h["LEAP"] == 18 and "LEAP_FUTURE" not in h
     path = _write(tmp_path, [("    xx", "LEAP SECONDS"), ("    18", "LEAP SECONDS"), ("", "END OF HEADER")])
     assert convert_eph.parse_rinex_header(path)["LEAP"] == 18
+
+
+def test_bdt_leap_seconds(tmp_path):
+    path = _write(tmp_path, [("     4                  BDT", "LEAP SECONDS"),
+                             ("", "END OF HEADER")])
+    assert convert_eph.parse_rinex_header(path)["LEAP"] == 18
+
+
+def test_bdt_leap_event_normalized_to_gps(tmp_path):
+    path = _write(tmp_path, [("     4     5  1095     0BDT", "LEAP SECONDS"),
+                             ("", "END OF HEADER")])
+    params = convert_eph.parse_rinex_header(path)
+    assert params["LEAP"] == 18
+    assert params["LEAP_FUTURE"] == {"dtlsf": 19, "wnlsf": 2451, "dn": 1}
+
+
+def test_rinex4_bds_sto(tmp_path):
+    path = tmp_path / "nav4.rnx"
+    path.write_text(RINEX4 + """> STO C06 D1D2
+    2026 07 19 00 00 00 BDUT                                  UTC(NTSC)
+     4.320000000000E+05 9.313225746155E-10 0.000000000000E+00 0.000000000000E+00
+""")
+    params = convert_eph.parse_rinex4_records(str(path))
+    assert params["BDUT"] == {"a0": 9.313225746155e-10, "a1": 0.0, "tot": 0, "wnt": 1072}

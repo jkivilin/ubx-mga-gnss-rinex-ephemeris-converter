@@ -1,10 +1,10 @@
 # ubx-mga-gnss-rinex-ephemeris-converter
 
-Converts RINEX navigation files to u-blox 8 / M8 UBX-MGA ephemeris messages (GPS, QZSS, GLONASS, Galileo) and provides a serial tool for sending assistance data to u-blox receivers.
+Converts RINEX navigation files to u-blox 8 / M8 UBX-MGA ephemeris messages (GPS, QZSS, GLONASS, Galileo, BeiDou) and provides a serial tool for sending assistance data to u-blox receivers.
 
 Provides two tools:
 
-- **convert_eph.py** — Converts RINEX 2/3 navigation files to UBX binary files containing MGA-GPS-EPH, MGA-QZSS-EPH, MGA-GLO-EPH, MGA-GAL-EPH, and supplementary messages (health, ionosphere, UTC, time offset)
+- **convert_eph.py** — Converts RINEX 2/3 navigation files to UBX binary files containing MGA-GPS-EPH, MGA-QZSS-EPH, MGA-GLO-EPH, MGA-GAL-EPH, MGA-BDS-EPH, and supplementary messages (health, ionosphere, UTC, time offset)
 - **ubx_tool.py** — Serial tool for interacting with u-blox receivers: send MGA messages, reset, measure TTFF, poll status, dump navigation database
 
 ## Background
@@ -62,6 +62,10 @@ The tool uses a built-in single-pass streaming parser (including `.gz` input) th
 | MGA-GAL-EPH | 0x13 0x02 | Galileo broadcast ephemeris (per satellite) |
 | MGA-GAL-TIMEOFFSET | 0x13 0x02 | Galileo-GPS time offset |
 | MGA-GAL-UTC | 0x13 0x02 | Galileo-UTC time correction |
+| MGA-BDS-EPH | 0x13 0x03 | BeiDou D1/D2 broadcast ephemeris (PRNs 1–63) |
+| MGA-BDS-UTC | 0x13 0x03 | BeiDou Time (BDT) to UTC correction |
+
+BeiDou D1/D2 ephemerides are enabled by default. The converter generates MGA-BDS-UTC when the input includes `LEAP SECONDS` and a `BDUT` correction in the RINEX 3 header or a RINEX 4 STO record. Each ephemeris carries the satellite's `SatH1` health flag.
 
 ### Usage
 
@@ -75,6 +79,9 @@ convert_eph.py brdc0380.26n brdc0380.26q -o eph.ubx
 # Mixed RINEX 3 (GPS + QZSS + GLONASS)
 convert_eph.py BRDC00WRD_R_20260390000_01D_MN.rnx -o eph.ubx
 
+# BeiDou only
+convert_eph.py BRDC00WRD_R_20260390000_01D_MN.rnx -o bds.ubx --systems BDS
+
 # Select specific target time (picks closest epoch per satellite)
 convert_eph.py brdc0380.26n -o eph.ubx --time 2026-02-07T16:00
 
@@ -87,7 +94,7 @@ convert_eph.py brdc0380.26n brdc0380.26q -o eph.ubx -v
 
 ### Epoch selection
 
-By default, the tool selects the most recent ephemeris epoch per satellite (within 4 hours for GPS/QZSS/Galileo, 1 hour for GLONASS). Use `--time` to select epochs closest to a specific time, or `--all-epochs` to include all available epochs.
+By default, the tool selects the most recent ephemeris epoch per satellite (within 4 hours for GPS/QZSS/Galileo/BeiDou, 1 hour for GLONASS). Use `--time` to select epochs closest to a specific time, or `--all-epochs` to include all available epochs.
 
 ### RINEX data sources
 
@@ -264,6 +271,7 @@ No hardware or network access is required — all tests run offline using constr
 - MGA-GPS-EPH and MGA-QZSS-EPH message builders
 - MGA-GLO-EPH message builder (ECEF state vector encoding, tau negation)
 - MGA-GPS-HEALTH, MGA-GPS-IONO, MGA-GPS-UTC message builders
+- BeiDou D1/D2 parsing, duplicate epoch handling and MGA-BDS-EPH and MGA-BDS-UTC encoding
 - GLONASS day number computation
 - Epoch selection logic (freshest, target time, max age filtering)
 - Integration tests with real RINEX 2 and RINEX 3 zip/gzip archives
