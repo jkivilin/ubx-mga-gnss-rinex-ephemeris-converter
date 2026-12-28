@@ -1454,9 +1454,10 @@ class TestIntegrationWithRealData:
         assert 0x00 in msg_ids  # GPS
         assert 0x06 in msg_ids  # GLONASS
         assert 0x03 in msg_ids  # BeiDou
-        # Each of the 57 BeiDou PRNs must appear once, even with duplicate records.
+        # Of 57 BeiDou PRNs, 22 are above 37 and C15 has only an all-zero record.
         bds_ids = [parse_ubx_frame(msg)[2][2] for sv, msg, _, _ in results if sv[0] == 'C']
-        assert len(bds_ids) == len(set(bds_ids)) == 57
+        assert len(bds_ids) == len(set(bds_ids)) == 34
+        assert max(bds_ids) == 37 and 15 not in bds_ids
 
     @pytest.mark.skipif(
         not os.path.exists(os.path.join(_TESTDATA, "brdc0400.26.zip")),
@@ -2362,7 +2363,7 @@ class TestSvLabelParsing:
     def test_plain_labels(self):
         assert convert_eph.parse_sv_label("R03") == ("R", 3)
         assert convert_eph.parse_sv_label("G32") == ("G", 32)
-        assert convert_eph.parse_sv_label("C63") == ("C", 63)
+        assert convert_eph.parse_sv_label("C37") == ("C", 37)
         assert convert_eph.parse_sv_label("E36") == ("E", 36)
         assert convert_eph.parse_sv_label("J01") == ("J", 1)
 
@@ -2372,19 +2373,19 @@ class TestSvLabelParsing:
         assert convert_eph.parse_sv_label("R20_1") is None
         assert convert_eph.parse_sv_label("R11_2") is None
 
-    def test_out_of_range_rejected(self, capsys):
-        for label in ("R00", "R32", "G00", "G33", "J00", "J11", "E00", "E37", "C00", "C64"):
+    def test_out_of_range_rejected(self):
+        for label in ("R00", "R32", "G00", "G33", "J00", "J11", "E00", "E37", "C00", "C38"):
             assert convert_eph.parse_sv_label(label) is None
-        assert capsys.readouterr().err == ""
 
-    def test_out_of_range_warning_opt_in_and_system_filter(self, capsys):
-        assert convert_eph.parse_sv_label("R32", warn=True) is None
-        assert convert_eph.parse_sv_label("R32", warn=True) is None
-        err_lines = capsys.readouterr().err.strip().splitlines()
-        assert len(err_lines) == 2
-        assert "R32" in err_lines[0]
+    def test_out_of_range_warning_per_system(self, capsys):
+        nav = dict.fromkeys(["C39", "R32", "C38", "C06", "R03_1"])
+        assert convert_eph._supported_svs(nav, {'GLO', 'BDS'}) == [("C06", "C", 6)]
+        assert capsys.readouterr().err.splitlines() == [
+            "Warning: skipping C38, C39 (svId outside 1-37)",
+            "Warning: skipping R32 (svId outside 1-31)",
+        ]
 
-        assert convert_eph.parse_sv_label("R32", systems={'GPS'}, warn=True) is None
+        assert convert_eph._supported_svs(nav, {'GPS'}) == []
         assert capsys.readouterr().err == ""
 
     def test_glonass_full_slot_range_kept(self):
@@ -2727,6 +2728,8 @@ class TestBeiDou:
         "     2.000000000000e+00 0.000000000000e+00 2.300000000000e-09 2.300000000000e-09\n",
         "     1.728000000000e+05 0.000000000000e+00                                      \n",
     ]
+    ZERO_RECORD = ("C06 2026 07 21 01 00 00" + " 0.000000000000e+00" * 3 + "\n"
+                   + ("    " + " 0.000000000000e+00" * 4 + "\n") * 7)
 
     @staticmethod
     def _decode(frame):
@@ -2770,6 +2773,80 @@ class TestBeiDou:
         assert parsed.Cuc == pytest.approx(-3.860797733068e-06, rel=1e-4)
         # m0 in semi-circles
         assert parsed.M0 == pytest.approx(2.775440888802 / math.pi, rel=1e-6)
+
+    def test_bds_ephemeris_all_fields(self, tmp_path):
+        """Check every raw field against the u-blox MGA-BDS-EPH table.
+
+        All values are distinct and non-zero, so swapped or dropped fields show up.
+        """
+        path = tmp_path / "bds.rnx"
+        path.write_text(self.HEADER + (
+            "C06 2026 07 21 01 00 00 2.998997224495e-04 1.812772154608e-12 1.500000000000e-18\n"
+            "     3.000000000000e+00-1.295312500000e+02 5.989535202468e-10 2.775440888802e+00\n"
+            "    -3.860797733068e-06 2.520977286622e-03 1.243641600013e-05 6.493237112045e+03\n"
+            "     1.728000000000e+05 9.033828973770e-08 1.754445599930e+00 3.864988684654e-08\n"
+            "     1.024791986997e+00-1.062343750000e+02-2.414194752079e+00-1.781502778170e-09\n"
+            "     5.264505002050e-10 0.000000000000e+00 1.072000000000e+03 0.000000000000e+00\n"
+            "     4.000000000000e+00 1.000000000000e+00-2.300000000000e-09 7.100000000000e-09\n"
+            "     1.764000000000e+05 5.000000000000e+00                                      \n"))
+        nav = convert_eph.load_rinex_nav(str(path))
+        [(_, frame, _, _)] = convert_eph.convert_rinex(nav)
+        payload = parse_ubx_frame(frame)[2]
+        semi = 1 / math.pi
+        # name: (offset, struct format, LSB, expected value in message units)
+        table = {
+            'type': (0, 'B', 1, 1), 'version': (1, 'B', 1, 0), 'svId': (2, 'B', 1, 6),
+            'SatH1': (4, 'B', 1, 1), 'IODC': (5, 'B', 1, 5),
+            'a2': (6, 'h', 2**-66, 1.5e-18),
+            'a1': (8, 'i', 2**-50, 1.812772154608e-12),
+            'a0': (12, 'i', 2**-33, 2.998997224495e-04),
+            'toc': (16, 'I', 8, 176400), 'TGD1': (20, 'h', 0.1, -2.3),
+            'URAI': (22, 'B', 1, 2), 'IODE': (23, 'B', 1, 3),
+            'toe': (24, 'I', 8, 172800),
+            'sqrtA': (28, 'I', 2**-19, 6493.237112045),
+            'e': (32, 'I', 2**-33, 2.520977286622e-03),
+            'omega': (36, 'i', 2**-31, -2.414194752079 * semi),
+            'Deltan': (40, 'h', 2**-43, 5.989535202468e-10 * semi),
+            'IDOT': (42, 'h', 2**-43, 5.264505002050e-10 * semi),
+            'M0': (44, 'i', 2**-31, 2.775440888802 * semi),
+            'Omega0': (48, 'i', 2**-31, 1.754445599930 * semi),
+            'OmegaDot': (52, 'i', 2**-43, -1.781502778170e-09 * semi),
+            'i0': (56, 'i', 2**-31, 1.024791986997 * semi),
+            'Cuc': (60, 'i', 2**-31, -3.860797733068e-06),
+            'Cus': (64, 'i', 2**-31, 1.243641600013e-05),
+            'Crc': (68, 'i', 2**-6, -106.234375), 'Crs': (72, 'i', 2**-6, -129.53125),
+            'Cic': (76, 'i', 2**-31, 9.033828973770e-08),
+            'Cis': (80, 'i', 2**-31, 3.864988684654e-08),
+        }
+        for name, (offset, fmt, lsb, expected) in table.items():
+            [raw] = struct.unpack_from('<' + fmt, payload, offset)
+            assert raw == pytest.approx(expected / lsb, abs=0.51), name
+
+    @pytest.mark.parametrize("best_only", [False, True])
+    def test_all_zero_record_skipped(self, tmp_path, best_only):
+        """A newer all-zero placeholder must not displace an older usable record."""
+        path = tmp_path / "bds.rnx"
+        path.write_text(self.HEADER + "".join(self.BDS_RECORD) + self.ZERO_RECORD
+                        + self.ZERO_RECORD.replace("C06", "C15"))
+        nav = convert_eph.load_rinex_nav(str(path), best_only=best_only)
+        [(sv_label, _, epoch, _)] = convert_eph.convert_rinex(nav)
+        assert (sv_label, epoch) == ("C06", datetime.datetime(2026, 7, 21))
+
+    def test_all_zero_record_skipped_all_epochs(self, tmp_path, monkeypatch):
+        path = tmp_path / "bds.rnx"
+        out = tmp_path / "out.ubx"
+        path.write_text(self.HEADER + "".join(self.BDS_RECORD) + self.ZERO_RECORD)
+        monkeypatch.setattr(sys, "argv",
+                            ["convert_eph.py", str(path), "-o", str(out), "--all-epochs"])
+        convert_eph.main()
+        assert len(out.read_bytes()) == 8 + 88
+
+    @pytest.mark.parametrize("best_only", [False, True])
+    def test_rinex2_ignores_bds_record(self, tmp_path, best_only):
+        path = tmp_path / "bds.26n"
+        record = ["C06 26  7 21  0  0  0.0" + self.BDS_RECORD[0][23:], *self.BDS_RECORD[1:]]
+        path.write_text(self.HEADER.replace("3.05", "2.12") + "".join(record))
+        assert convert_eph.load_rinex_nav(str(path), best_only=best_only) == {}
 
     @pytest.mark.parametrize("best_only", [False, True])
     def test_rinex4_bds_message_types(self, tmp_path, best_only):

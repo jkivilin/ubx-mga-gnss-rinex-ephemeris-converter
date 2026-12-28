@@ -62,10 +62,10 @@ The tool uses a built-in single-pass streaming parser (including `.gz` input) th
 | MGA-GAL-EPH | 0x13 0x02 | Galileo broadcast ephemeris (per satellite) |
 | MGA-GAL-TIMEOFFSET | 0x13 0x02 | Galileo-GPS time offset |
 | MGA-GAL-UTC | 0x13 0x02 | Galileo-UTC time correction |
-| MGA-BDS-EPH | 0x13 0x03 | BeiDou D1/D2 broadcast ephemeris (PRNs 1–63) |
+| MGA-BDS-EPH | 0x13 0x03 | BeiDou D1/D2 broadcast ephemeris (PRNs 1–37) |
 | MGA-BDS-UTC | 0x13 0x03 | BeiDou Time (BDT) to UTC correction |
 
-BeiDou D1/D2 ephemerides are enabled by default. The converter generates MGA-BDS-UTC when the input includes `LEAP SECONDS` and a `BDUT` correction in the RINEX 3 header or a RINEX 4 STO record. Each ephemeris carries the satellite's `SatH1` health flag.
+BeiDou D1/D2 ephemerides are enabled by default. The converter generates MGA-BDS-UTC when the input includes `LEAP SECONDS` and a `BDUT` correction in the RINEX 3 header or a RINEX 4 STO record. Each ephemeris carries the satellite's `SatH1` health flag. PRNs above 37 are skipped because u-blox specifies MGA-BDS-EPH for svId 1–37 only.
 
 ### Usage
 
@@ -76,7 +76,7 @@ convert_eph.py brdc0380.26n -o eph.ubx
 # GPS + QZSS from separate files
 convert_eph.py brdc0380.26n brdc0380.26q -o eph.ubx
 
-# Mixed RINEX 3 (GPS + QZSS + GLONASS)
+# Mixed RINEX 3 (all supported systems)
 convert_eph.py BRDC00WRD_R_20260390000_01D_MN.rnx -o eph.ubx
 
 # BeiDou only
@@ -85,7 +85,7 @@ convert_eph.py BRDC00WRD_R_20260390000_01D_MN.rnx -o bds.ubx --systems BDS
 # Select specific target time (picks closest epoch per satellite)
 convert_eph.py brdc0380.26n -o eph.ubx --time 2026-02-07T16:00
 
-# GPS and GLONASS only (skip QZSS and Galileo)
+# GPS and GLONASS only
 convert_eph.py brdc0380.26n -o eph.ubx --systems GPS,GLO
 
 # Verbose output with per-satellite details
@@ -94,7 +94,7 @@ convert_eph.py brdc0380.26n brdc0380.26q -o eph.ubx -v
 
 ### Epoch selection
 
-By default, the tool selects the most recent ephemeris epoch per satellite (within 4 hours for GPS/QZSS/Galileo/BeiDou, 1 hour for GLONASS). Use `--time` to select epochs closest to a specific time, or `--all-epochs` to include all available epochs.
+By default, the tool selects the most recent ephemeris epoch per satellite, however old it is. Use `--time` to select epochs closest to a specific time, limited to `--max-age` hours from it (default 4, GLONASS at most 1), or `--all-epochs` to include all available epochs.
 
 ### RINEX data sources
 

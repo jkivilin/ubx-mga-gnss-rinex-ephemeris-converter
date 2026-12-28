@@ -214,15 +214,23 @@ class _BestEpochSelector:
         return nav or None
 
 
-def _has_valid_sentinel(block, line_idx, col_start):
-    """True when the sentinel float field on block[line_idx] is non-blank and finite."""
+def _is_valid_sentinel(sentinel, val):
+    """True when a sentinel value marks a usable record.
+
+    Merged files carry all-zero placeholder records, so sqrtA must also be positive.
+    """
+    return math.isfinite(val) and (sentinel != 'sqrtA' or val > 0)
+
+
+def _has_valid_sentinel(block, line_idx, col_start, sentinel):
+    """True when the sentinel float field on block[line_idx] marks a usable record."""
     if len(block) <= line_idx:
         return False
     try:
         val = _parse_rinex2_float(block[line_idx].rstrip('\r\n')[col_start:col_start+19])
     except (ValueError, OverflowError):
         return False
-    return math.isfinite(val)
+    return _is_valid_sentinel(sentinel, val)
 
 
 def _extract_rinex2_meta(lines):
@@ -293,7 +301,8 @@ def parse_rinex2_nav(filepath, systems=None, *, best_only=False,
 
     Returns dict mapping SV label to sorted list of (epoch_dt, fields), or None.
     """
-    prefixes = _systems_to_prefixes(systems)
+    # Only GPS and QZSS records use the RINEX 2 field layout parsed here.
+    prefixes = [p for p in _systems_to_prefixes(systems) if p in 'GJ']
     selector = _BestEpochSelector(target_time, max_age_hours, is_rinex2=True) if best_only else None
     by_sv = {}
     with _open_text(filepath) as f:
@@ -318,7 +327,7 @@ def parse_rinex2_nav(filepath, systems=None, *, best_only=False,
             i += 8
             continue
         if selector is not None:
-            if _has_valid_sentinel(block, 2, 60 + offset):
+            if _has_valid_sentinel(block, 2, 60 + offset, 'sqrtA'):
                 selector.consider(sv_label, epoch, block)
         else:
             result = _parse_rinex2_nav_record(block)
@@ -488,7 +497,7 @@ def _handle_rinex3_block(sys_char, block, prefixes, by_sv, selector):
             return
         sv_label, epoch = meta
         if sys_char == 'R':
-            if _has_valid_sentinel(block, 1, 4):
+            if _has_valid_sentinel(block, 1, 4, 'X'):
                 selector.consider(sv_label, epoch, block)
             return
         dsrc = None
@@ -501,7 +510,7 @@ def _handle_rinex3_block(sys_char, block, prefixes, by_sv, selector):
                 return
         if sys_char == 'E' and dsrc is not None and _is_inav(dsrc):
             selector.mark_inav(sv_label, block)
-        if _has_valid_sentinel(block, 2, 61):
+        if _has_valid_sentinel(block, 2, 61, 'sqrtA'):
             selector.consider(sv_label, epoch, block, dsrc=dsrc)
         return
 
@@ -603,7 +612,7 @@ def _is_inav(datasrc):
 
 
 # Per-constellation valid u-blox MGA svId ranges (GLONASS slot is a 5-bit field: 1-31).
-_SV_RANGES = {'G': (1, 32), 'J': (1, 10), 'R': (1, 31), 'E': (1, 36), 'C': (1, 63)}
+_SV_RANGES = {'G': (1, 32), 'J': (1, 10), 'R': (1, 31), 'E': (1, 36), 'C': (1, 37)}
 _SV_SYSTEMS = {'G': 'GPS', 'J': 'QZSS', 'R': 'GLO', 'E': 'GAL', 'C': 'BDS'}
 _SYSTEM_TO_PREFIX = {v: k for k, v in _SV_SYSTEMS.items()}
 _SV_LABEL_RE = re.compile(r'([GJREC])([0-9]{2})')
@@ -618,7 +627,7 @@ def _systems_to_prefixes(systems):
     return ''.join(_SYSTEM_TO_PREFIX.get(s, s if s in _SV_SYSTEMS else '') for s in systems)
 
 
-def parse_sv_label(sv_label, *, systems=None, warn=False):
+def parse_sv_label(sv_label, *, systems=None):
     """Parse a plain SV label (e.g. 'R03') into (prefix, sv_num), or None if invalid.
 
     Rejects suffixed labels (such as '_N') and out-of-range svIds.
@@ -631,11 +640,27 @@ def parse_sv_label(sv_label, *, systems=None, warn=False):
         return None
     lo, hi = _SV_RANGES[prefix]
     if not lo <= sv_num <= hi:
-        if warn:
-            print(f"Warning: skipping {prefix}{sv_num:02d} (svId outside {lo}-{hi})",
-                  file=sys.stderr)
         return None
     return prefix, sv_num
+
+
+def _supported_svs(nav, systems):
+    """Return sorted (sv_label, prefix, sv_id) for SVs that MGA messages can address.
+
+    Out-of-range SVs are reported in one warning per system.
+    """
+    supported = []
+    skipped = {}
+    for sv_label in sorted(nav):
+        parsed = parse_sv_label(sv_label, systems=systems)
+        if parsed is not None:
+            supported.append((sv_label, *parsed))
+        elif _SV_LABEL_RE.fullmatch(sv_label) and _SV_SYSTEMS[sv_label[0]] in systems:
+            skipped.setdefault(sv_label[0], []).append(sv_label)
+    for prefix, labels in skipped.items():
+        lo, hi = _SV_RANGES[prefix]
+        print(f"Warning: skipping {', '.join(labels)} (svId outside {lo}-{hi})", file=sys.stderr)
+    return supported
 
 
 def load_rinex_nav(filepath, systems=None, *, best_only=False,
@@ -1240,7 +1265,7 @@ def convert_bds_epoch(sv_id, epoch_data, toc_seconds):
     """Full conversion: RINEX BeiDou epoch -> complete UBX message bytes.
 
     Args:
-        sv_id: BeiDou PRN number (1-63)
+        sv_id: BeiDou PRN number (1-37)
         epoch_data: RINEX BeiDou field values
         toc_seconds: Toc in seconds of week
     Returns:
@@ -1804,7 +1829,7 @@ def select_best_epoch(sv_records, target_time=None, max_age_hours=4.0, sentinel=
 
     valid = [
         (i, ep) for i, (ep, fields) in enumerate(sv_records)
-        if sentinel in fields and math.isfinite(fields[sentinel])
+        if sentinel in fields and _is_valid_sentinel(sentinel, fields[sentinel])
     ]
     if not valid:
         return None
@@ -1855,12 +1880,7 @@ def convert_rinex(nav, target_time=None, max_age_hours=4.0, systems=None):
         systems = {'GPS', 'QZSS', 'GLO', 'GAL', 'BDS'}
 
     messages = []
-    for sv_label in sorted(nav):
-        parsed = parse_sv_label(sv_label, systems=systems, warn=True)
-        if parsed is None:
-            continue
-        prefix, sv_id = parsed
-
+    for sv_label, prefix, sv_id in _supported_svs(nav, systems):
         # GLONASS ephemeris has shorter validity (~30 min updates)
         age = min(max_age_hours, 1.0) if prefix == 'R' else max_age_hours
         sentinel = 'X' if prefix == 'R' else 'sqrtA'
@@ -1908,7 +1928,7 @@ Examples:
         help='Target time for epoch selection (ISO format, e.g. 2026-02-07T16:00). '
              'Default: latest available epoch.')
     parser.add_argument('--max-age', type=float, default=4.0, metavar='HOURS',
-        help='Maximum ephemeris age in hours (default: 4.0, GLONASS capped at 1.0)')
+        help='With --time, maximum distance from it in hours (default: 4.0, GLONASS capped at 1.0)')
     parser.add_argument('--systems', default='GPS,QZSS,GLO,GAL,BDS',
         help='Comma-separated GNSS systems to include (default: GPS,QZSS,GLO,GAL,BDS)')
     parser.add_argument('--all-epochs', action='store_true',
@@ -1973,15 +1993,12 @@ Examples:
             continue
 
         if args.all_epochs:
-            for sv_label in sorted(svs):
-                parsed = parse_sv_label(sv_label, systems=systems, warn=True)
-                if parsed is None:
-                    continue
-                prefix, sv_id = parsed
+            for sv_label, prefix, sv_id in _supported_svs(nav, systems):
                 sentinel = 'X' if prefix == 'R' else 'sqrtA'
 
                 for epoch_time, raw_fields in nav[sv_label]:
-                    if sentinel not in raw_fields or not math.isfinite(raw_fields[sentinel]):
+                    if (sentinel not in raw_fields
+                            or not _is_valid_sentinel(sentinel, raw_fields[sentinel])):
                         continue
                     epoch_vals = {
                         var: (0.0 if not math.isfinite(val) else val)
