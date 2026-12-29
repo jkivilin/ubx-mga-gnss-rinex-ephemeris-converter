@@ -52,10 +52,10 @@ The tool uses a built-in single-pass streaming parser (including `.gz` input) th
 | Message | Class/ID | Description |
 |---------|----------|-------------|
 | MGA-GPS-EPH | 0x13 0x00 | GPS broadcast ephemeris (per satellite) |
-| MGA-QZSS-EPH | 0x13 0x05 | QZSS broadcast ephemeris (per satellite) |
+| MGA-QZSS-EPH | 0x13 0x05 | QZSS broadcast ephemeris (J01–J05) |
 | MGA-GLO-EPH | 0x13 0x06 | GLONASS broadcast ephemeris (per satellite) |
 | MGA-GPS-HEALTH | 0x13 0x00 | GPS satellite health status |
-| MGA-QZSS-HEALTH | 0x13 0x05 | QZSS satellite health status |
+| MGA-QZSS-HEALTH | 0x13 0x05 | QZSS satellite health status (J01–J05) |
 | MGA-GPS-IONO | 0x13 0x00 | GPS ionosphere model parameters (Klobuchar) |
 | MGA-GPS-UTC | 0x13 0x00 | GPS-UTC time correction |
 | MGA-GLO-TIMEOFFSET | 0x13 0x06 | GLONASS-UTC/GPS time correction |
@@ -66,6 +66,8 @@ The tool uses a built-in single-pass streaming parser (including `.gz` input) th
 | MGA-BDS-UTC | 0x13 0x03 | BeiDou Time (BDT) to UTC correction |
 
 BeiDou D1/D2 ephemerides are enabled by default. The converter generates MGA-BDS-UTC when the input includes `LEAP SECONDS` and a `BDUT` correction in the RINEX 3 header or a RINEX 4 STO record. Each ephemeris carries the satellite's `SatH1` health flag. PRNs above 37 are skipped because u-blox specifies MGA-BDS-EPH for svId 1–37 only.
+
+QZSS satellites above J05 are skipped because u-blox specifies MGA-QZSS-EPH for svId 1–5 only.
 
 ### Usage
 

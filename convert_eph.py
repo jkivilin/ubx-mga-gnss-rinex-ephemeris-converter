@@ -612,8 +612,9 @@ def _is_inav(datasrc):
 
 
 # Per-constellation valid u-blox MGA svId ranges (GLONASS slot is a 5-bit field: 1-31).
-# BeiDou PRNs go up to 63, but u-blox specifies MGA-BDS-EPH for svId 1-37 only.
-_SV_RANGES = {'G': (1, 32), 'J': (1, 10), 'R': (1, 31), 'E': (1, 36), 'C': (1, 37)}
+# BeiDou PRNs go up to 63 and QZSS up to J10, but u-blox specifies MGA-BDS-EPH for
+# svId 1-37 and MGA-QZSS-EPH for svId 1-5 only.
+_SV_RANGES = {'G': (1, 32), 'J': (1, 5), 'R': (1, 31), 'E': (1, 36), 'C': (1, 37)}
 _SV_SYSTEMS = {'G': 'GPS', 'J': 'QZSS', 'R': 'GLO', 'E': 'GAL', 'C': 'BDS'}
 _SYSTEM_TO_PREFIX = {v: k for k, v in _SV_SYSTEMS.items()}
 _SV_LABEL_RE = re.compile(r'([GJREC])([0-9]{2})')
@@ -836,7 +837,7 @@ def rinex_epoch_to_mga_eph(sv_id, epoch_data, toc_seconds):
     """Convert one RINEX ephemeris epoch to MGA-GPS/QZSS-EPH raw integers.
 
     Args:
-        sv_id: satellite PRN number (1-32 for GPS, 1-10 for QZSS)
+        sv_id: satellite PRN number (1-32 for GPS, 1-5 for QZSS)
         epoch_data: dict-like with RINEX field values (floats)
         toc_seconds: Toc in seconds of GPS week
 

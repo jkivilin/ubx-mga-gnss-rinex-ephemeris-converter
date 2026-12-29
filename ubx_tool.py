@@ -783,7 +783,7 @@ def build_mga_gps_eph(sv_id, raw, mga_class=0x13, mga_id=0x00):
     Build UBX-MGA-GPS-EPH (or MGA-QZSS-EPH) payload from raw integer values.
 
     Args:
-        sv_id: satellite PRN (1-32 for GPS, 1-10 for QZSS)
+        sv_id: satellite PRN (1-32 for GPS, 1-5 for QZSS)
         raw: dict of raw integer values from decode_gps_subframes()['_raw']
         mga_class: 0x13 (MGA)
         mga_id: 0x00 (GPS) or 0x05 (QZSS)
