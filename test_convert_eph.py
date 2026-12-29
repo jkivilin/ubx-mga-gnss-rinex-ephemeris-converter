@@ -1446,6 +1446,8 @@ class TestIntegrationWithRealData:
         # Verify latest epochs are not dropped when trailing spare columns are blank
         assert by_sv['G07'] == datetime.datetime(2026, 2, 10, 6, 0, 0)
         assert by_sv['J04'] == datetime.datetime(2026, 2, 10, 4, 0, 0)
+        # The file also has J07 and J08, which MGA-QZSS-EPH does not cover.
+        assert [sv for sv in by_sv if sv[0] == 'J'] == ['J02', 'J03', 'J04']
 
         msg_ids = set()
         for _, msg_bytes, _, _ in results:
@@ -2366,6 +2368,7 @@ class TestSvLabelParsing:
         assert convert_eph.parse_sv_label("C37") == ("C", 37)
         assert convert_eph.parse_sv_label("E36") == ("E", 36)
         assert convert_eph.parse_sv_label("J01") == ("J", 1)
+        assert convert_eph.parse_sv_label("J05") == ("J", 5)
 
     def test_georinex_suffix_rejected(self):
         # Reject '_N' suffixes so int() cannot parse e.g. '03_1' as 31.
@@ -2374,7 +2377,7 @@ class TestSvLabelParsing:
         assert convert_eph.parse_sv_label("R11_2") is None
 
     def test_out_of_range_rejected(self):
-        for label in ("R00", "R32", "G00", "G33", "J00", "J11", "E00", "E37", "C00", "C38"):
+        for label in ("R00", "R32", "G00", "G33", "J00", "J06", "E00", "E37", "C00", "C38"):
             assert convert_eph.parse_sv_label(label) is None
 
     def test_out_of_range_warning_per_system(self, capsys):
