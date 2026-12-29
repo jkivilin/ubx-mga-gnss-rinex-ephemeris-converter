@@ -96,7 +96,9 @@ convert_eph.py brdc0380.26n brdc0380.26q -o eph.ubx -v
 
 ### Epoch selection
 
-By default, the tool selects the most recent ephemeris epoch per satellite, however old it is. Use `--time` to select epochs closest to a specific time, limited to `--max-age` hours from it (default 4, GLONASS at most 1), or `--all-epochs` to include all available epochs.
+By default, the tool selects the most recent ephemeris epoch per satellite. Merged files can contain leftover records that are years old or stamped in the future, so a satellite is skipped if that epoch is more than `--max-age` hours (default 4, GLONASS at most 1) from the median of its system. The age is relative to the rest of the file, not to the current time, so check that the file itself is recent.
+
+Use `--time` to select epochs closest to a specific time, limited to `--max-age` hours from it, or `--all-epochs` to include all available epochs regardless of age.
 
 ### RINEX data sources
 

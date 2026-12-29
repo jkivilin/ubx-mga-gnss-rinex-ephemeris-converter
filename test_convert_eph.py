@@ -1456,10 +1456,13 @@ class TestIntegrationWithRealData:
         assert 0x00 in msg_ids  # GPS
         assert 0x06 in msg_ids  # GLONASS
         assert 0x03 in msg_ids  # BeiDou
-        # Of 57 BeiDou PRNs, 22 are above 37 and C15 has only an all-zero record.
+        # Of 57 BeiDou PRNs, 22 are above 37, C15 has only an all-zero record and C18
+        # only one from 2020.
         bds_ids = [parse_ubx_frame(msg)[2][2] for sv, msg, _, _ in results if sv[0] == 'C']
-        assert len(bds_ids) == len(set(bds_ids)) == 34
-        assert max(bds_ids) == 37 and 15 not in bds_ids
+        assert len(bds_ids) == len(set(bds_ids)) == 33
+        assert max(bds_ids) == 37 and not {15, 18} & set(bds_ids)
+        # Leftover Galileo records from 2017, 2023 and 2025, and GLONASS over 1 hour old
+        assert not {'E01', 'E22', 'E24', 'R11', 'R28'} & set(by_sv)
 
     @pytest.mark.skipif(
         not os.path.exists(os.path.join(_TESTDATA, "brdc0400.26.zip")),
@@ -2400,6 +2403,57 @@ class TestSvLabelParsing:
             assert convert_eph.parse_sv_label(label) is None
 
 
+class TestDefaultAgeLimit:
+    """Without a target time, each SV is compared with the median epoch of its system."""
+
+    NOW = datetime.datetime(2026, 2, 10, 12)
+
+    def _selected(self, monkeypatch, ages_hours, **kwargs):
+        """Convert SVs whose only epoch is the given number of hours before NOW."""
+        monkeypatch.setattr(convert_eph, '_encode_eph_message', lambda *args: b'')
+        nav = {
+            sv: [(self.NOW - datetime.timedelta(hours=age),
+                  {'X': 1.0} if sv[0] == 'R' else {'sqrtA': 5153.0})]
+            for sv, age in ages_hours.items()
+        }
+        return [sv for sv, _, _, _ in convert_eph.convert_rinex(nav, **kwargs)]
+
+    def test_old_and_future_epochs_skipped(self, monkeypatch, capsys):
+        ages = {'G01': 0, 'G02': 2, 'G03': 4, 'G04': 24 * 365, 'G05': -25}
+        assert self._selected(monkeypatch, ages) == ['G01', 'G02', 'G03']
+        assert capsys.readouterr().err == (
+            "Warning: skipping G04 (2025-02-10 12:00), G05 (2026-02-11 13:00): "
+            "epoch outside max age\n")
+
+    def test_even_count_prefers_later_epoch(self, monkeypatch):
+        assert self._selected(monkeypatch, {'G01': 24 * 365, 'G02': 0}) == ['G02']
+
+    def test_unsupported_svs_do_not_affect_median(self, monkeypatch):
+        ages = {'C01': 0, 'C02': 0, 'C40': 99, 'C41': 99, 'C42': 99}
+        assert self._selected(monkeypatch, ages) == ['C01', 'C02']
+
+    def test_limit_is_inclusive_and_configurable(self, monkeypatch):
+        ages = {'G01': 0, 'G02': 0, 'G03': 4, 'G04': 5}
+        assert self._selected(monkeypatch, ages) == ['G01', 'G02', 'G03']
+        assert self._selected(monkeypatch, ages, max_age_hours=5) == list(ages)
+
+    def test_glonass_capped_at_one_hour(self, monkeypatch):
+        ages = {'R01': 0, 'R02': 0, 'R03': 1, 'R04': 1.5}
+        assert self._selected(monkeypatch, ages) == ['R01', 'R02', 'R03']
+        assert self._selected(monkeypatch, ages, max_age_hours=0.5) == ['R01', 'R02']
+
+    def test_systems_are_independent(self, monkeypatch):
+        """Systems update at different rates, so one must not set the age for another."""
+        ages = {'G01': 6, 'G02': 6, 'G03': 6, 'R01': 0, 'R02': 0}
+        assert self._selected(monkeypatch, ages) == list(ages)
+
+    def test_target_time_uses_its_own_limit(self, monkeypatch, capsys):
+        ages = {'G01': 0, 'G02': 0, 'G03': 24}
+        target = self.NOW - datetime.timedelta(hours=23)
+        assert self._selected(monkeypatch, ages, target_time=target) == ['G03']
+        assert capsys.readouterr().err == ""
+
+
 class TestDuplicateAndSuffixedSvs:
     @staticmethod
     def _mk_nav(sv_labels, var='sqrtA'):
@@ -2843,6 +2897,18 @@ class TestBeiDou:
                             ["convert_eph.py", str(path), "-o", str(out), "--all-epochs"])
         convert_eph.main()
         assert len(out.read_bytes()) == 8 + 88
+
+    def test_all_epochs_ignores_max_age(self, tmp_path, monkeypatch):
+        path = tmp_path / "bds.rnx"
+        out = tmp_path / "out.ubx"
+        record = "".join(self.BDS_RECORD)
+        path.write_text(self.HEADER + record + record.replace("C06", "C07")
+                        + record.replace("C06 2026", "C08 2020"))
+        for options, count in (([], 2), (["--all-epochs"], 3)):
+            monkeypatch.setattr(sys, "argv",
+                                ["convert_eph.py", str(path), "-o", str(out), *options])
+            convert_eph.main()
+            assert len(out.read_bytes()) == count * (8 + 88)
 
     @pytest.mark.parametrize("best_only", [False, True])
     def test_rinex2_ignores_bds_record(self, tmp_path, best_only):

@@ -1865,13 +1865,44 @@ def _encode_eph_message(prefix, sv_id, epoch_vals, epoch_time):
     return convert_epoch(sv_id, epoch_vals, toc_seconds, msg_id)
 
 
+def _drop_outdated(selected, max_age_hours):
+    """Drop SVs whose newest epoch is too far from the median of their system.
+
+    Merged files can hold leftover records that are years old, and records stamped in
+    the future. MGA messages carry no full date, so a receiver cannot tell them apart
+    from current ones. The median tolerates both and also works for archived files.
+
+    Args:
+        selected: list of (sv_label, prefix, sv_id, record_index, epoch_time)
+        max_age_hours: dict mapping system prefix to its age limit in hours
+    """
+    epochs = {}
+    for _, prefix, _, _, epoch_time in selected:
+        epochs.setdefault(prefix, []).append(epoch_time)
+    # For an even count take the later of the middle two: leftovers are mostly old.
+    median = {prefix: sorted(eps)[len(eps) // 2] for prefix, eps in epochs.items()}
+
+    kept, dropped = [], []
+    for item in selected:
+        sv_label, prefix, _, _, epoch_time = item
+        offset = abs((epoch_time - median[prefix]).total_seconds()) / 3600.0
+        if offset > max_age_hours[prefix]:
+            dropped.append(f"{sv_label} ({epoch_time:%Y-%m-%d %H:%M})")
+        else:
+            kept.append(item)
+    if dropped:
+        print(f"Warning: skipping {', '.join(dropped)}: epoch outside max age", file=sys.stderr)
+    return kept
+
+
 def convert_rinex(nav, target_time=None, max_age_hours=4.0, systems=None):
     """Convert parsed RINEX navigation data to list of UBX MGA-EPH messages.
 
     Args:
         nav: dict mapping SV label to sorted list of (epoch_dt, fields_dict)
         target_time: target time for epoch selection (datetime.datetime)
-        max_age_hours: maximum ephemeris age
+        max_age_hours: maximum distance from target_time, or without one, from the
+            median epoch of the satellite's system (GLONASS capped at 1 hour)
         systems: set of systems to include, e.g. {'GPS', 'QZSS', 'GLO', 'GAL', 'BDS'}
                  (default: all)
 
@@ -1881,16 +1912,21 @@ def convert_rinex(nav, target_time=None, max_age_hours=4.0, systems=None):
     if systems is None:
         systems = {'GPS', 'QZSS', 'GLO', 'GAL', 'BDS'}
 
-    messages = []
-    for sv_label, prefix, sv_id in _supported_svs(nav, systems):
-        # GLONASS ephemeris has shorter validity (~30 min updates)
-        age = min(max_age_hours, 1.0) if prefix == 'R' else max_age_hours
-        sentinel = 'X' if prefix == 'R' else 'sqrtA'
-        result = select_best_epoch(nav[sv_label], target_time, age, sentinel=sentinel)
-        if result is None:
-            continue
+    max_age = dict.fromkeys(_SV_SYSTEMS, max_age_hours)
+    # GLONASS ephemeris has shorter validity (~30 min updates)
+    max_age['R'] = min(max_age_hours, 1.0)
 
-        idx, epoch_time = result
+    selected = []
+    for sv_label, prefix, sv_id in _supported_svs(nav, systems):
+        sentinel = 'X' if prefix == 'R' else 'sqrtA'
+        result = select_best_epoch(nav[sv_label], target_time, max_age[prefix], sentinel=sentinel)
+        if result is not None:
+            selected.append((sv_label, prefix, sv_id, *result))
+    if target_time is None:
+        selected = _drop_outdated(selected, max_age)
+
+    messages = []
+    for sv_label, prefix, sv_id, idx, epoch_time in selected:
         _, raw_fields = nav[sv_label][idx]
         epoch_vals = {
             var: (0.0 if not math.isfinite(val) else val)
@@ -1928,9 +1964,10 @@ Examples:
     parser.add_argument('-o', '--output', required=True, help='Output UBX binary file')
     parser.add_argument('--time', metavar='DATETIME',
         help='Target time for epoch selection (ISO format, e.g. 2026-02-07T16:00). '
-             'Default: latest available epoch.')
+             'Default: latest available epoch, subject to --max-age.')
     parser.add_argument('--max-age', type=float, default=4.0, metavar='HOURS',
-        help='With --time, maximum distance from it in hours (default: 4.0, GLONASS capped at 1.0)')
+        help='Maximum distance in hours from --time, or without it from the median epoch of '
+             'the same system (default: 4.0, GLONASS capped at 1.0)')
     parser.add_argument('--systems', default='GPS,QZSS,GLO,GAL,BDS',
         help='Comma-separated GNSS systems to include (default: GPS,QZSS,GLO,GAL,BDS)')
     parser.add_argument('--all-epochs', action='store_true',
@@ -1982,8 +2019,7 @@ Examples:
 
         svs = list(nav.keys())
         all_times = sorted({ep for recs in nav.values() for ep, _ in recs})
-        label = "Satellites" if args.all_epochs else "Selected satellites"
-        print(f"  {label}: {len(svs)}, epochs: {len(all_times)}", file=sys.stderr)
+        print(f"  Loaded satellites: {len(svs)}, epochs: {len(all_times)}", file=sys.stderr)
         if all_times:
             print(f"  Time range: {all_times[0].isoformat()} to {all_times[-1].isoformat()}",
                   file=sys.stderr)
